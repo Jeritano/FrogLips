@@ -459,6 +459,34 @@ describe("ToolApprovalDialog", () => {
     );
   });
 
+  it("names the process, its program and the exact signal before a kill", () => {
+    const { queue } = mount();
+    act(
+      () =>
+        void queue().request("kill_process", { pid: 4321, signal: "sigkill" }, "destructive", {
+          kill: {
+            pid: 4321,
+            signal: "KILL",
+            name: "node",
+            path: "/opt/homebrew/bin/node",
+            command: "node /w/server.js \u202Etxt",
+            started: "1.000000",
+          },
+        }),
+    );
+    const chip = q('[data-testid="agent-confirm-kill"]')!.textContent ?? "";
+    expect(chip).toContain("Send SIGKILL to node (process 4321)");
+    const program = q('[data-testid="agent-confirm-kill-program"]')!.textContent ?? "";
+    expect(program).toContain("/opt/homebrew/bin/node");
+    expect(program).toContain("node /w/server.js");
+    // Text a program put in its own arguments cannot disguise itself.
+    expect(program).not.toContain("\u202E");
+    expect(q('[data-testid="agent-confirm-hidden"]')).not.toBeNull();
+    expect(q('[data-testid="agent-confirm-summary"]')!.textContent).toBe(
+      "Kill process: SIGKILL → pid 4321",
+    );
+  });
+
   it("says before a delete when undo can bring it back", () => {
     const { queue } = mount();
     act(() => void queue().request("delete_path", { path: "/w/notes.txt" }, "destructive"));

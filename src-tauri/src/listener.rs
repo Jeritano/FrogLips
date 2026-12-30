@@ -378,10 +378,49 @@ pub fn listening_pids(port: u16) -> Vec<u32> {
     sys::listening_pids(port, IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
+/// A TCP port of this Mac that loopback connections reach, and who listens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listening {
+    pub pid: u32,
+    pub port: u16,
+    /// Bound to a loopback address, not to every address of this Mac.
+    pub loopback_only: bool,
+}
+
+/// Every TCP port this user's processes listen on that loopback connections
+/// reach.
+pub fn loopback_listeners() -> Vec<Listening> {
+    sys::loopback_listeners()
+}
+
 /// The running process `pid`, or `None` when there is none (an exited one
 /// waiting to be reaped counts as none).
 pub fn identity(pid: u32) -> Option<Holder> {
     sys::identity(pid)
+}
+
+/// A running process of this user, also one whose program file is gone (a
+/// server rebuilt while it runs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Process {
+    pub pid: u32,
+    pub parent: u32,
+    pub name: String,
+    /// Its program, as the kernel reports it; `None` when the file is gone.
+    pub exe: Option<PathBuf>,
+    /// See [`Holder::start`].
+    pub start: (u64, u64),
+}
+
+/// The running process `pid`, as [`identity`] but with its parent and name.
+pub fn process(pid: u32) -> Option<Process> {
+    sys::process(pid)
+}
+
+/// The arguments (the program's own name first) and the environment process
+/// `pid` started with; empty when the system does not show them.
+pub fn command_line(pid: u32) -> (Vec<String>, Vec<String>) {
+    sys::command_line(pid).unwrap_or_default()
 }
 
 #[cfg(target_os = "macos")]
@@ -730,36 +769,144 @@ mod sys {
         out
     }
 
-    pub(super) fn identity(pid: u32) -> Option<Holder> {
-        let pid_c = libc::c_int::try_from(pid).ok().filter(|p| *p > 0)?;
+    pub(super) fn loopback_listeners() -> Vec<super::Listening> {
+        let at = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut out: Vec<super::Listening> = Vec::new();
+        for pid in own_pids() {
+            for fd in socket_fds(pid) {
+                let Some(info) = socket_info(pid, fd) else {
+                    continue;
+                };
+                let Some((port, true)) = tcp_listener(&info, at) else {
+                    continue;
+                };
+                let found = super::Listening {
+                    pid: pid as u32,
+                    port,
+                    loopback_only: !tcp_listener(&info, ELSEWHERE).is_some_and(|(_, r)| r),
+                };
+                if !out.contains(&found) {
+                    out.push(found);
+                }
+            }
+        }
+        out
+    }
+
+    /// An address no interface has (from the documentation range): only a
+    /// socket bound to every address is reached there.
+    const ELSEWHERE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+
+    /// What the kernel keeps about the running process `pid`; `None` for an
+    /// exited one waiting to be reaped and for another user's.
+    fn bsd_info(pid: libc::c_int) -> Option<libc::proc_bsdinfo> {
         // SAFETY: an all-zero proc_bsdinfo is valid (plain integers).
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
         // SAFETY: writes at most `size` bytes, the size of `info`.
         let n = unsafe {
             libc::proc_pidinfo(
-                pid_c,
+                pid,
                 libc::PROC_PIDTBSDINFO,
                 0,
                 &mut info as *mut _ as *mut libc::c_void,
                 size,
             )
         };
-        if n != size || info.pbi_status == libc::SZOMB {
-            return None;
-        }
+        (n == size && info.pbi_status != libc::SZOMB).then_some(info)
+    }
+
+    /// The program file of process `pid`.
+    fn program_of(pid: libc::c_int) -> Option<PathBuf> {
         let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         // SAFETY: writes at most `buf.len()` bytes into `buf`.
-        let len = unsafe { libc::proc_pidpath(pid_c, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
         if len <= 0 {
             return None;
         }
         buf.truncate(len as usize);
+        Some(PathBuf::from(String::from_utf8_lossy(&buf).into_owned()))
+    }
+
+    fn valid_pid(pid: u32) -> Option<libc::c_int> {
+        libc::c_int::try_from(pid).ok().filter(|p| *p > 0)
+    }
+
+    pub(super) fn identity(pid: u32) -> Option<Holder> {
+        let pid_c = valid_pid(pid)?;
+        let info = bsd_info(pid_c)?;
         Some(Holder {
             pid,
-            exe: PathBuf::from(String::from_utf8_lossy(&buf).into_owned()),
+            exe: program_of(pid_c)?,
             start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
         })
+    }
+
+    pub(super) fn process(pid: u32) -> Option<super::Process> {
+        let pid_c = valid_pid(pid)?;
+        let info = bsd_info(pid_c)?;
+        let text = |raw: &[libc::c_char]| -> String {
+            let bytes: Vec<u8> = raw
+                .iter()
+                .take_while(|c| **c != 0)
+                .map(|c| *c as u8)
+                .collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let exe = program_of(pid_c);
+        let name = exe
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| Some(text(&info.pbi_name)).filter(|n| !n.is_empty()))
+            .unwrap_or_else(|| text(&info.pbi_comm));
+        Some(super::Process {
+            pid,
+            parent: info.pbi_ppid,
+            name,
+            exe,
+            start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+        })
+    }
+
+    pub(super) fn command_line(pid: u32) -> Option<(Vec<String>, Vec<String>)> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, valid_pid(pid)?];
+        // The kernel's own limit for arguments and environment together.
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut len = buf.len();
+        // SAFETY: `mib` names three levels; at most `len` bytes, the size of
+        // `buf`, are written and `len` is set to how many.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        buf.truncate(len);
+        split_command_line(&buf)
+    }
+
+    /// The arguments and environment in a `KERN_PROCARGS2` answer: the
+    /// number of arguments, the program's path, padding, then each string
+    /// ended by a NUL.
+    pub(super) fn split_command_line(raw: &[u8]) -> Option<(Vec<String>, Vec<String>)> {
+        let (count, rest) = raw.split_first_chunk::<4>()?;
+        let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+        let path_end = rest.iter().position(|b| *b == 0)?;
+        let rest = &rest[path_end..];
+        let first = rest.iter().position(|b| *b != 0).unwrap_or(rest.len());
+        let mut words = rest[first..]
+            .split(|b| *b == 0)
+            .map(|w| String::from_utf8_lossy(w).into_owned());
+        let args = words.by_ref().take(count).collect();
+        Some((args, words.take_while(|w| !w.is_empty()).collect()))
     }
 
     /// True when `pid` runs under a sandbox profile, or cannot be checked.
@@ -806,6 +953,18 @@ mod sys {
     }
 
     pub(super) fn identity(_pid: u32) -> Option<Holder> {
+        None
+    }
+
+    pub(super) fn loopback_listeners() -> Vec<super::Listening> {
+        Vec::new()
+    }
+
+    pub(super) fn process(_pid: u32) -> Option<super::Process> {
+        None
+    }
+
+    pub(super) fn command_line(_pid: u32) -> Option<(Vec<String>, Vec<String>)> {
         None
     }
 
@@ -1106,12 +1265,42 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn a_process_is_described_with_its_command_line_and_ports() {
+        let port = free_port();
+        let shared = free_port();
+        let one = listener(port, Some("127.0.0.1"), None);
+        let every = listener(shared, None, None);
+        let open = loopback_listeners();
+        let of = |p: u16| {
+            open.iter()
+                .find(|l| l.port == p)
+                .map(|l| (l.pid, l.loopback_only))
+        };
+        assert_eq!(of(port), Some((one.0.id(), true)));
+        assert_eq!(of(shared), Some((every.0.id(), false)));
+        let p = process(one.0.id()).unwrap();
+        assert_eq!(p.parent, std::process::id());
+        assert_eq!(p.start, identity(one.0.id()).unwrap().start);
+        let (args, _) = command_line(one.0.id());
+        assert_eq!(args[..2], [LISTENER_PROGRAM, "-e"]);
+        assert_eq!(args.len(), 3);
+        // macOS shows the variables of the user's programs, not of its own.
+        let (_, env) = command_line(std::process::id());
+        assert!(env.iter().any(|e| e.starts_with("PATH=")), "{env:?}");
+        assert_eq!(process(u32::MAX), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn a_scan_is_quick() {
         let port = free_port();
         let started = std::time::Instant::now();
         let _ = listening_pids(port);
         let took = started.elapsed();
         eprintln!("listener scan took {took:?}");
+        let started = std::time::Instant::now();
+        let n = loopback_listeners().len();
+        eprintln!("listing {n} listeners took {:?}", started.elapsed());
         assert!(took < Duration::from_secs(2), "{took:?}");
     }
 }

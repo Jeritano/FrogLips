@@ -509,6 +509,7 @@ fn sandbox_profile(home: &Path) -> String {
     p.push_str(crate::agent::shell::SESSION_RULES);
     p.push_str(crate::agent::shell::PROCESS_RULES);
     p.push_str(crate::agent::shell::NAME_LOOKUP_SERVICE_RULE);
+    p.push_str(&crate::agent::cage::server_rule());
     p
 }
 

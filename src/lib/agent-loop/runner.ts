@@ -29,6 +29,7 @@ import { TOOLS } from "./tools";
 import { REGISTRY_BY_NAME } from "./tool-registry";
 import { lookUpComputerUseTarget } from "./computer-targets";
 import { lookUpUndoTarget } from "./undo-target";
+import { lookUpKillTarget } from "./kill-target";
 import { RunTasks, tasksEndWithRun } from "./run-tasks";
 import {
   COMPUTER_USE_TOOLS,
@@ -95,7 +96,7 @@ import {
   rejectionBody,
   runWithConcurrency,
 } from "./runner-helpers";
-import { api, type CheckpointTurn } from "../tauri-api";
+import { api, type CheckpointTurn, type KillTarget } from "../tauri-api";
 import { logDiag } from "../diagnostics";
 import { sanitizePromptLine, stripHiddenChars, stripRoleFraming } from "./untrusted-fence";
 import { modelSeesPictures, takePicture, takesPicture } from "./pictures";
@@ -2278,11 +2279,24 @@ async function runLeasedAgentLoop(
           undo = found.target;
         }
 
+        // Ending a process: it is named before anyone is asked, Froglips and
+        // its servers are refused, and only that process is signalled.
+        let kill: KillTarget | undefined;
+        if (!dryRun && fnName === "kill_process") {
+          const found = await lookUpKillTarget(args);
+          if (!found.ok) {
+            refuse(found.kind, found.message);
+            continue;
+          }
+          kill = found.target;
+        }
+
         if (needsConfirm || site.verdict === "ask") {
           const context: ConfirmContext = {
             ...(site.verdict === "ask" ? { egress: site.target } : {}),
             ...(computerUse ? { computerUse } : {}),
             ...(undo ? { undo } : {}),
+            ...(kill ? { kill } : {}),
             ...(stop ? { fullAccessStop: stop } : {}),
           };
           const decision: ConfirmDecision =
@@ -2487,6 +2501,7 @@ async function runLeasedAgentLoop(
                   model: opts.model,
                   computerUse,
                   undo,
+                  kill,
                 }),
                 signal,
               );

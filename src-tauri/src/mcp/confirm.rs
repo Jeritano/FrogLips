@@ -904,8 +904,9 @@ mod tests {
         let launch = "'gh' wants to run a program on this Mac.\n\nProgram: \"npx\"\n\
                       Arguments: \"-y\" \"@modelcontextprotocol/server-github\"\n\
                       Variables:\n  GITHUB_TOKEN = <hidden credential, 40 characters, ending abcd>\n\n\
-                      It runs as you, with your access to files and the network, and its tools \
-                      are offered to the agent. While it is turned on, Froglips starts it at \
+                      It runs as you, with your access to files and the network and the macOS \
+                      permissions you gave Froglips (such as Screen Recording or \
+                      Accessibility), and its tools are offered to the agent. While it is turned on, Froglips starts it at \
                       every launch. You are asked again if the program, its arguments or any \
                       variable changes.";
         assert!(fits_on(launch, 640.0));

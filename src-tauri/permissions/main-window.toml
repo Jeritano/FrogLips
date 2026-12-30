@@ -60,6 +60,7 @@ commands.allow = [
   "agent_hash_file",
   "agent_http_request",
   "agent_kill_process",
+  "agent_kill_target",
   "agent_list_dir",
   "agent_list_processes",
   "agent_list_undo",

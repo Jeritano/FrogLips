@@ -40,6 +40,7 @@ const NO_APPROVAL: [(&str, &[&str]); 4] = [
         "says what an action would do, or reports the app's own state",
         &[
             "agent_resolve_app",
+            "agent_kill_target",
             "agent_resolve_open_target",
             "agent_classify_shell",
             "agent_classify_applescript",

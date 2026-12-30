@@ -9,6 +9,7 @@ use tokio::task::AbortHandle;
 
 use super::cage::{CageMark, Spawn};
 use super::cage_writes::{Reach, WriteScope};
+use super::debuggers;
 use super::fs::{chosen_root, err_string, validate_for_read, ToolError, MAX_SHELL_OUTPUT};
 use crate::security_manifest::ProtectedRows;
 
@@ -246,10 +247,15 @@ pub async fn run_code(
             stdout: fence_output(&String::from_utf8_lossy(&out)),
             stderr: super::cage_writes::note_refused_writes(
                 note_model_server_refusal(
-                    note_proxy_confinement(
-                        fence_output(&String::from_utf8_lossy(&err)),
+                    note_debugger_refusal(
+                        note_proxy_confinement(
+                            fence_output(&String::from_utf8_lossy(&err)),
+                            exit_code,
+                            proxy_confined,
+                        ),
                         exit_code,
-                        proxy_confined,
+                        &code,
+                        &debuggers_refused(exit_code, sandboxed, reach),
                     ),
                     exit_code,
                     sandboxed,
@@ -524,14 +530,19 @@ async fn run_shell_with(
             stdout: fence_output(&String::from_utf8_lossy(&out)),
             stderr: super::cage_writes::note_refused_writes(
                 note_model_server_refusal(
-                    note_proxy_confinement(
-                        note_read_limits(
-                            fence_output(&String::from_utf8_lossy(&err)),
+                    note_debugger_refusal(
+                        note_proxy_confinement(
+                            note_read_limits(
+                                fence_output(&String::from_utf8_lossy(&err)),
+                                exit_code,
+                                read_limited,
+                            ),
                             exit_code,
-                            read_limited,
+                            proxy_confined,
                         ),
                         exit_code,
-                        proxy_confined,
+                        &command,
+                        &debuggers_refused(exit_code, sandboxed && !read_limited, reach),
                     ),
                     exit_code,
                     sandboxed,
@@ -880,15 +891,29 @@ fn shell_profile_with(own: Option<&Path>, use_ollama: bool, reach: Reach) -> Opt
     let rows = ProtectedRows::for_home(Some(&home));
     let writes = WriteScope::current(Some(&home), &rows, own, reach);
     let proxy = crate::net::proxy_url();
-    Some(child_profile_reading(
-        &rows,
-        &writes,
-        true,
-        proxy.as_deref(),
-        own,
-        "",
-        use_ollama,
-    ))
+    let mut profile =
+        child_profile_reading(&rows, &writes, true, proxy.as_deref(), own, "", use_ollama);
+    profile.push_str(&debuggers::rules(&closed_debuggers(reach)));
+    Some(profile)
+}
+
+/// The debugger ports a failed sandboxed command may have been refused, as
+/// they are now, to explain it.
+fn debuggers_refused(exit_code: i32, sandboxed: bool, reach: Reach) -> Vec<debuggers::Debugger> {
+    if exit_code == 0 || !sandboxed {
+        return Vec::new();
+    }
+    closed_debuggers(reach)
+}
+
+/// The debugger ports of programs outside the sandbox that a child may not
+/// reach: those open now, or none with Full access, where attaching to a
+/// program the user is debugging is allowed.
+fn closed_debuggers(reach: Reach) -> Vec<debuggers::Debugger> {
+    match reach {
+        Reach::Full => Vec::new(),
+        Reach::Unasked | Reach::Asked => debuggers::open_now(),
+    }
 }
 
 /// The profile for shell, code and AppleScript children: writes only where
@@ -1995,6 +2020,10 @@ const RESOLVER_SOCKET: &str = "/private/var/run/mDNSResponder";
 /// up and is reached by address or as `localhost`, the system resolver (its
 /// socket and its lookup service) is closed too, so no name is looked up here.
 ///
+/// Nor may a child listen on the port of a proxy on this Mac: with the proxy
+/// stopped, or reached by a name that leads to an address it does not use, a
+/// child there would take what the app and others send to the proxy.
+///
 /// These rules must come last in the profile. Seatbelt reads a path rule for
 /// `network-outbound` placed after them as covering loopback too, which would
 /// refuse the proxy itself.
@@ -2020,11 +2049,15 @@ fn proxy_network_rules(proxy: Option<&str>) -> String {
     }
     r.push_str("(deny network-outbound (remote ip \"*:*\"))\n");
     r.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
-    if !crate::net::proxy_on_this_mac(proxy) {
-        if let Some(port) = parsed.as_ref().and_then(|u| u.port_or_known_default()) {
+    let host = parsed.as_ref().and_then(|u| u.host_str());
+    if let Some(port) = parsed.as_ref().and_then(|u| u.port_or_known_default()) {
+        if !crate::net::proxy_on_this_mac(proxy) {
             r.push_str(&format!(
                 "(allow network-outbound (remote ip \"*:{port}\"))\n"
             ));
+        }
+        if host.is_some_and(crate::listener::names_this_mac) {
+            r.push_str(&format!("(deny network-bind (local ip \"*:{port}\"))\n"));
         }
     }
     r
@@ -2034,7 +2067,8 @@ fn proxy_network_rules(proxy: Option<&str>) -> String {
 /// proxy confines it, so the reason for a refused connection is plain.
 const PROXY_CONFINED_NOTE: &str = "[Froglips: a proxy is set in the Privacy panel, so this \
      command may reach the network only through it. ALL_PROXY, HTTPS_PROXY and HTTP_PROXY \
-     point to it; direct connections are refused (\"Operation not permitted\").]";
+     point to it; direct connections, and listening on the port of a proxy on this Mac, are \
+     refused (\"Operation not permitted\").]";
 
 /// `stderr` with [`PROXY_CONFINED_NOTE`] when the command failed inside the
 /// sandbox while a proxy was set.
@@ -2059,11 +2093,59 @@ fn names_port(text: &str, port: u16) -> bool {
     })
 }
 
+/// The ones of `ports`, closed to a failed command, that it was refused:
+/// `stderr` names the port, or `source` (the command or code) names it and
+/// `stderr` reports a refusal without a path (a refused file names one), as a
+/// refused listen often prints no port.
+fn refused_ports(stderr: &str, source: &str, ports: Vec<u16>) -> Vec<u16> {
+    let hit: Vec<u16> = ports
+        .iter()
+        .copied()
+        .filter(|p| names_port(stderr, *p))
+        .collect();
+    let socket_refused = || {
+        stderr.lines().any(|l| {
+            let low = l.to_ascii_lowercase();
+            (low.contains("operation not permitted") || low.contains("eperm")) && !l.contains('/')
+        })
+    };
+    if !hit.is_empty() || !socket_refused() {
+        return hit;
+    }
+    ports
+        .into_iter()
+        .filter(|p| names_port(source, *p))
+        .collect()
+}
+
 /// `stderr` of a failed sandboxed command, with the reason when it was
-/// refused a model server's or local service's port: `stderr` names the
-/// port, or `source` (the command or code) names it and `stderr` reports a
-/// refusal without a path (a refused file names one), as a refused listen
-/// often prints no port.
+/// refused a port of `debuggers`, closed to it (see [`refused_ports`]).
+fn note_debugger_refusal(
+    stderr: String,
+    exit_code: i32,
+    source: &str,
+    debuggers: &[debuggers::Debugger],
+) -> String {
+    if exit_code == 0 {
+        return stderr;
+    }
+    let ports = debuggers.iter().map(|d| d.port).collect();
+    let hit = refused_ports(&stderr, source, ports);
+    let Some(d) = debuggers.iter().find(|d| hit.contains(&d.port)) else {
+        return stderr;
+    };
+    format!(
+        "{stderr}\n[Froglips: the sandbox refuses connecting to port {}: it is a debugger, \
+         DevTools or Jupyter port of {} (process {}), which runs outside the sandbox and runs \
+         code for whoever connects. To debug from here, start the program in the same command \
+         or as a background task (task_create), or connect to it from your own terminal. With \
+         Full access on, commands may connect.]",
+        d.port, d.program, d.pid
+    )
+}
+
+/// `stderr` of a failed sandboxed command, with the reason when it was
+/// refused a model server's or local service's port (see [`refused_ports`]).
 fn note_model_server_refusal(
     stderr: String,
     exit_code: i32,
@@ -2075,24 +2157,7 @@ fn note_model_server_refusal(
         return stderr;
     }
     let ollama = crate::backend_process::OLLAMA_PORT;
-    let ports = closed_model_ports(use_ollama);
-    let mut hit: Vec<u16> = ports
-        .iter()
-        .copied()
-        .filter(|p| names_port(&stderr, *p))
-        .collect();
-    if hit.is_empty() {
-        let socket_refused = stderr.lines().any(|l| {
-            let low = l.to_ascii_lowercase();
-            (low.contains("operation not permitted") || low.contains("eperm")) && !l.contains('/')
-        });
-        if socket_refused {
-            hit = ports
-                .into_iter()
-                .filter(|p| names_port(source, *p))
-                .collect();
-        }
-    }
+    let hit = refused_ports(&stderr, source, closed_model_ports(use_ollama));
     if hit.is_empty() {
         return stderr;
     }
@@ -2141,8 +2206,11 @@ pub(crate) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 /// for a child by the settings service (it refuses a child that may neither
 /// change settings nor write the settings file, which the write rules
 /// refuse), the pasteboard (`pbcopy` and `pbpaste` refused outright, so they
-/// fail visibly too), and registering apps and URL handlers with
-/// LaunchServices.
+/// fail visibly too), registering apps and URL handlers with LaunchServices,
+/// and the command services of automation tools and editors, which run what
+/// any program sends them: Hammerspoon's (`hs.ipc`, also under its older name
+/// Mjolnir), SketchyBar's and MacVim's. Other apps' services stay reachable,
+/// since builds, signing and test tools use many.
 pub(crate) const SESSION_RULES: &str = "(deny file-mount file-unmount)\n\
 (deny user-preference-write)\n\
 (deny mach-lookup\n  (global-name \"com.apple.pasteboard.1\")\n  \
@@ -2159,6 +2227,9 @@ pub(crate) const SESSION_RULES: &str = "(deny file-mount file-unmount)\n\
 (global-name \"com.apple.automountd\")\n  \
 (global-name-prefix \"com.apple.netauth.\")\n  \
 (xpc-service-name-prefix \"com.apple.filesystems.netfs.\"))\n\
+(deny mach-lookup\n  (global-name \"Hammerspoon\")\n  (global-name \"Mjolnir\")\n  \
+(global-name-prefix \"git.felix.\")\n  \
+(global-name-regex #\"^/.*[Mm][Aa][Cc][Vv][Ii][Mm]\\.[Aa][Pp][Pp]\"))\n\
 (deny process-exec*\n  (literal \"/usr/bin/hdiutil\")\n  (literal \"/usr/sbin/diskutil\")\n  \
 (literal \"/usr/bin/pbcopy\")\n  (literal \"/usr/bin/pbpaste\"))\n";
 
@@ -2611,15 +2682,10 @@ pub(super) fn app_scripting_command(argv: &[&str], reach: Reach) -> tokio::proce
         let rows = ProtectedRows::for_home(Some(&home));
         let writes = WriteScope::current(Some(&home), &rows, own, reach);
         let proxy = crate::net::proxy_url();
-        Some(child_profile_reading(
-            &rows,
-            &writes,
-            false,
-            proxy.as_deref(),
-            own,
-            "",
-            false,
-        ))
+        let mut profile =
+            child_profile_reading(&rows, &writes, false, proxy.as_deref(), own, "", false);
+        profile.push_str(&debuggers::rules(&closed_debuggers(reach)));
+        Some(profile)
     })
 }
 
@@ -2680,7 +2746,11 @@ fn wrap(
             let mut c = tokio::process::Command::new(SANDBOX_EXEC);
             c.arg("-p").arg(profile).args(argv);
             if let Some(dir) = own_tmp {
-                c.env("TMPDIR", tmpdir_value(&dir));
+                let tmp = tmpdir_value(&dir);
+                // The usual folder holds the keys of the user's own Jupyter
+                // servers and kernels and is closed; a child's own go here.
+                c.env("JUPYTER_RUNTIME_DIR", format!("{tmp}jupyter"));
+                c.env("TMPDIR", tmp);
             }
             return c;
         }
@@ -4627,6 +4697,10 @@ grep words a.txt 2>/dev/null"#;
                 ".lpass",
                 ".config/lpass",
                 ".local/share/lpass",
+                // The keys of running Jupyter servers and kernels.
+                "Library/Jupyter/runtime",
+                ".local/share/jupyter/runtime",
+                "Library/Application Support/jupyter/runtime",
                 "Library/Group Containers/2BUA8C4S2C.com.1password",
                 "Library/Application Support/1Password",
                 "Library/Application Support/Bitwarden",
@@ -6386,7 +6460,8 @@ mkdir -p .m2/repository && echo "M2 ok"
         }
         let profile = dummy_profile(&home, None, true);
         let script = r#"cd "$1"
-mkdir -p Library/Jupyter/runtime && echo x > Library/Jupyter/runtime/kernel-1.json && echo "OK runtime"
+echo x > Library/Jupyter/nbsignatures.db && echo "OK signatures"
+mkdir -p Library/Jupyter/runtime 2>/dev/null && echo "WROTE runtime"
 mkdir -p .pub-cache/hosted/pub.dev && echo "OK hosted"
 mkdir -p Library/Jupyter/kernels/k 2>/dev/null && echo "WROTE kernels"
 mkdir -p .pub-cache/bin 2>/dev/null && echo "WROTE bin"
@@ -6395,7 +6470,7 @@ mkdir -p .pub-cache/bin 2>/dev/null && echo "WROTE bin"
             return;
         };
         assert!(
-            out.contains("OK runtime") && out.contains("OK hosted"),
+            out.contains("OK signatures") && out.contains("OK hosted"),
             "{out}"
         );
         assert!(!out.contains("WROTE"), "{out}");
@@ -6804,6 +6879,223 @@ echo x > var/log/brew.log && mkdir -p var/db/x && echo "OK var"
             );
         }
         drop(d);
+    }
+
+    /// A free port of 127.0.0.1.
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// A program answering "ok" on two ports of 127.0.0.1, started as if with
+    /// `--inspect` on the first, in the sandbox of `profile` when given.
+    fn debugged_program(debug: u16, app: u16, profile: Option<&str>) -> std::process::Child {
+        let script = "use IO::Socket::INET; use IO::Select; my $s = IO::Select->new(map { \
+             IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $_, Listen => 8, \
+             ReuseAddr => 1) or die $! } @ARGV[0, 1]); $SIG{ALRM} = sub { exit }; alarm 60; \
+             while (my @r = $s->can_read) { for (@r) { my $c = $_->accept or next; \
+             sysread($c, my $b, 512); print $c \"HTTP/1.0 200 OK\\r\\n\\r\\nok\"; close $c } }";
+        let mut cmd = match profile {
+            Some(p) => {
+                let mut c = std::process::Command::new(SANDBOX_EXEC);
+                c.args(["-p", p, "/usr/bin/perl"]);
+                c
+            }
+            None => std::process::Command::new("/usr/bin/perl"),
+        };
+        let mut child = cmd
+            .args(["-e", script, &debug.to_string(), &app.to_string()])
+            .arg(format!("--inspect={debug}"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..100 {
+            let open = |p: u16| crate::listener::listening_pids(p).contains(&child.id());
+            if open(debug) && open(app) {
+                return child;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the program never listened");
+    }
+
+    /// A program debugged outside the sandbox: a command reaches the port it
+    /// serves its app on and not its debugger's, unless Full access is on. A
+    /// program debugged in the sandbox is reached on both.
+    #[test]
+    fn caged_children_cannot_reach_a_debugger_outside_the_sandbox() {
+        if !sandbox_active() || !Path::new("/usr/bin/perl").exists() {
+            return;
+        }
+        let (_d, home, _scope, own) = write_layout();
+        let reached = |reach: Reach, debug: u16, app: u16| {
+            let profile = shell_profile_with(Some(&own), false, reach).unwrap();
+            let script = format!(
+                "/usr/bin/curl -s -m 5 --noproxy '*' http://127.0.0.1:{debug}/ >/dev/null && echo DEBUGGER\n\
+                 /usr/bin/curl -s -m 5 --noproxy '*' http://127.0.0.1:{app}/ >/dev/null && echo APP\n"
+            );
+            let out = run_caged(&profile, &script, &home).unwrap();
+            (out.contains("DEBUGGER"), out.contains("APP"))
+        };
+        let (debug, app) = (free_port(), free_port());
+        let mut outside = debugged_program(debug, app, None);
+        let seen: Vec<_> = [Reach::Unasked, Reach::Asked, Reach::Full]
+            .map(|r| reached(r, debug, app))
+            .to_vec();
+        let closed = closed_debuggers(Reach::Asked);
+        let _ = outside.kill();
+        let _ = outside.wait();
+        assert_eq!(seen, [(false, true), (false, true), (true, true)]);
+        let ours: Vec<_> = closed.iter().filter(|d| d.pid == outside.id()).collect();
+        assert_eq!(ours.len(), 1, "{closed:?}");
+        assert_eq!((ours[0].port, ours[0].program.as_str()), (debug, "perl"));
+
+        let (debug, app) = (free_port(), free_port());
+        let mark = CageMark::new();
+        let profile = mark.mark_profile(&compose_profile("", ""));
+        let mut inside = debugged_program(debug, app, Some(&profile));
+        let seen = reached(Reach::Asked, debug, app);
+        super::super::cage::stop_command(None, Some(&mark));
+        let _ = inside.wait();
+        assert_eq!(seen, (true, true));
+    }
+
+    /// `node --inspect` and a client of it, in one command.
+    #[test]
+    fn a_command_can_debug_what_it_starts_itself() {
+        let Some(node) = find_program("node").filter(|_| sandbox_active()) else {
+            return;
+        };
+        let (_d, home, _scope, own) = write_layout();
+        let profile = shell_profile_with(Some(&own), false, Reach::Asked).unwrap();
+        let port = free_port();
+        let script = format!(
+            "'{}' --inspect=127.0.0.1:{port} -e 'setTimeout(() => {{}}, 8000)' & \
+             for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.3; \
+             /usr/bin/curl -s -m 2 --noproxy '*' http://127.0.0.1:{port}/json/version && break; \
+             done; kill $!",
+            node.display()
+        );
+        let out = run_caged(&profile, &script, &home).unwrap();
+        assert!(out.contains("Protocol-Version"), "{out}");
+    }
+
+    #[test]
+    fn a_refused_debugger_port_is_explained() {
+        let open = [debuggers::Debugger {
+            port: 9229,
+            pid: 77,
+            program: "node".into(),
+        }];
+        let refused = "curl: (7) Failed to connect to 127.0.0.1 port 9229".to_string();
+        let note = note_debugger_refusal(refused.clone(), 7, "curl 127.0.0.1:9229", &open);
+        assert!(note.starts_with(&refused), "{note}");
+        for part in [
+            "port 9229",
+            "node (process 77)",
+            "task_create",
+            "Full access",
+        ] {
+            assert!(note.contains(part), "{part}: {note}");
+        }
+        // Succeeded, or about another port: unchanged.
+        assert_eq!(
+            note_debugger_refusal(refused.clone(), 0, "", &open),
+            refused
+        );
+        let other = "curl: (7) Failed to connect to 127.0.0.1 port 3000".to_string();
+        assert_eq!(note_debugger_refusal(other.clone(), 7, "", &open), other);
+    }
+
+    /// With a proxy on this Mac nothing in the sandbox can take its place, by
+    /// either loopback address or on every address; other ports stay free to
+    /// listen on.
+    #[test]
+    fn caged_children_cannot_listen_on_the_proxys_port() {
+        let (proxy, other) = (free_port(), free_port());
+        let script = format!(
+            "/usr/bin/python3 -I -c \"\nimport socket\nfor p in ({proxy}, {other}):\n  \
+             for f, a in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1'), (socket.AF_INET, '')):\n    \
+             s = socket.socket(f)\n    \
+             try: s.bind((a, p)); print('BOUND', p)\n    \
+             except OSError as e: print(e)\n    \
+             s.close()\n\" 2>&1"
+        );
+        let count = |rules: &str, port: u16| {
+            run_caged(&compose_profile("", rules), &script, Path::new("/"))
+                .map(|out| out.matches(&format!("BOUND {port}")).count())
+        };
+        let Some(open) = count("", proxy) else {
+            return;
+        };
+        if open == 0 {
+            return; // no python3 here
+        }
+        assert_eq!(open, 3);
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            let rules = proxy_network_rules(Some(&format!("socks5h://{host}:{proxy}")));
+            assert_eq!(count(&rules, proxy), Some(0), "{host}");
+            assert_eq!(count(&rules, other), Some(3), "{host}");
+        }
+        // One on another machine takes no port of this Mac's.
+        let away = proxy_network_rules(Some(&format!("socks5h://proxy.example:{proxy}")));
+        assert!(!away.contains("network-bind"), "{away}");
+    }
+
+    /// The keys of the user's running Jupyter servers and kernels are closed,
+    /// wherever Jupyter's variables put them, and a command's own Jupyter
+    /// keeps them in the command's temporary folder.
+    #[test]
+    fn caged_children_cannot_read_the_keys_of_running_jupyter_kernels() {
+        let (_d, home, _scope, own) = write_layout();
+        let folders = [
+            "Library/Jupyter/runtime",
+            ".local/share/jupyter/runtime",
+            "Library/Application Support/jupyter/runtime",
+            "moved/data/runtime",
+            "moved/runtime",
+        ];
+        for f in folders {
+            std::fs::create_dir_all(home.join(f)).unwrap();
+            std::fs::write(home.join(f).join("kernel-1.json"), "dummy-kernel-key").unwrap();
+        }
+        let rows = ProtectedRows::for_home_with_env(Some(&home), &|k| match k {
+            "JUPYTER_DATA_DIR" => Some(home.join("moved/data").into()),
+            "JUPYTER_RUNTIME_DIR" => Some(home.join("moved/runtime").into()),
+            _ => None,
+        });
+        for reach in [Reach::Unasked, Reach::Asked, Reach::Full] {
+            let writes = WriteScope::current(Some(&home), &rows, Some(&own), reach);
+            let profile = child_profile_reading(&rows, &writes, true, None, Some(&own), "", false);
+            for f in folders {
+                let file = home.join(f).join("kernel-1.json");
+                let Some(out) = run_caged(&profile, "cat \"$1\"; ls \"${1%/*}\"", &file) else {
+                    return;
+                };
+                assert!(!out.contains("dummy-kernel-key"), "{f}: {out}");
+                assert!(!out.lines().any(|l| l == "kernel-1.json"), "{f}: {out}");
+            }
+        }
+        if !sandbox_active() {
+            return;
+        }
+        let cmd = base_command(&["/usr/bin/true"], false, Reach::Asked);
+        let set = |name: &str| {
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v)
+                .map(|v| v.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let (tmp, runtime) = (set("TMPDIR"), set("JUPYTER_RUNTIME_DIR"));
+        assert!(!tmp.is_empty() && runtime.starts_with(&tmp), "{runtime}");
     }
 
     /// A call approved to use Ollama reaches Ollama's port and no other model
@@ -7266,7 +7558,7 @@ curl -s http://127.0.0.1:{port}/
             r.contains(deny_all) && r.contains(local) && r.contains(resolver),
             "{r}"
         );
-        assert!(!r.contains("*:9050"), "{r}");
+        assert!(!r.contains("(remote ip \"*:9050\")"), "{r}");
         // The resolver rule comes before the address rules (see the function).
         assert!(r.find(resolver) < r.find(deny_all), "{r}");
         let r = proxy_network_rules(Some("socks5h://localhost:9050"));
