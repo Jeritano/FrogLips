@@ -79,6 +79,13 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
   its page.
 - A document collection indexed again no longer keeps its **Stale** mark, and the
   search box no longer offers a deleted collection.
+- Flow cards and auto-routes can use the built-in engine's models, and a route
+  answers on the engine that has its model loaded.
+- The Flow editor's "Next run" stays right while the editor is open.
+- A chat channel's setup page no longer shows another channel's state for a moment.
+- Agent mode turned on by the first-run setup is still on after a restart.
+- "Saved to" no longer appears in another chat, and a wrapped code block stays
+  wrapped.
 - A scheduled workflow run that was due just as the app quit is made up for at
   the next start instead of being lost.
 - When one person sends two emails, each answer goes to its own email.

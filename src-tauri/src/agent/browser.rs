@@ -1234,8 +1234,8 @@ mod tests {
         );
         assert_eq!(super::backend::devtools_at("not a url"), None);
         // Held back from the sandbox's children from the app's start.
-        let lib = include_str!("../lib.rs");
-        assert!(lib.contains("agent::browser::reserve_devtools_port();"));
+        let startup = include_str!("../startup.rs");
+        assert!(startup.contains("agent::browser::reserve_devtools_port();"));
     }
 
     /// While the DevTools address is taken, Chrome is not started, and the
