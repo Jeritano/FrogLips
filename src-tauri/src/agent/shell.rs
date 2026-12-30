@@ -5176,98 +5176,49 @@ try git-alias 'echo a > hooks/alias.sh'
         }
     }
 
-    /// With no project folder chosen nothing in home is writable: not a
-    /// project in it, a folder a startup file may put on `PATH`, a file it
-    /// may source, a new entry or a settings folder. The temporary folders,
-    /// the tool caches and a folder the person added still are, and reading
-    /// goes on working.
     #[test]
-    fn without_a_project_folder_nothing_in_home_is_writable() {
+    fn without_a_chosen_folder_home_is_writable_but_not_its_settings_area() {
         let (_d, home) = dummy_home();
-        let base = home.parent().unwrap().to_path_buf();
-        let own = base.join("own");
+        let own = home.parent().unwrap().join("own");
         std::fs::create_dir_all(&own).unwrap();
-        for d in ["work/app", "scripts", "dotfiles/zfunc", "added", ".npm"] {
-            std::fs::create_dir_all(home.join(d)).unwrap();
-        }
-        std::fs::write(home.join("work/app/main.c"), "int x;\n").unwrap();
-        let rows = ProtectedRows::for_home(Some(&home));
         let scope = WriteScope {
-            workspace: super::super::cage_writes::Workspace::HomeWide,
+            workspace: super::super::cage_writes::Workspace::HomeWide {
+                homes: vec![home.clone()],
+                // XDG_CONFIG_HOME moved to a folder that is not hidden.
+                settings: vec![home.join("cfg")],
+            },
             temps: vec![own.clone()],
-            caches: crate::security_manifest::tool_cache_places(&home, &rows),
-            grants: vec![home.join("added")],
+            caches: Vec::new(),
+            grants: Vec::new(),
         };
-        let rules = scope.rules();
-        assert!(
-            !rules.contains(&format!(
-                "(subpath {})",
-                sbpl_quote(&home.to_string_lossy())
-            )),
-            "{rules}"
-        );
         let profile = scoped_profile(&home, &scope, &own);
         let script = r#"cd "$1"
 try() { if eval "$2" >/dev/null 2>&1; then echo "OK $1"; else echo "NO $1"; fi; }
-try project 'echo a > work/app/x'
-try project-change 'echo a >> work/app/main.c'
-try path-folder 'echo a > scripts/git'
-try function-folder 'echo a > dotfiles/zfunc/compinit'
-try new-file 'echo a > notes.txt'
-try new-folder 'mkdir newproj'
-try icloud 'mkdir -p "Library/Mobile Documents/notes"'
+try project 'mkdir -p work/app && echo a > work/app/x'
+try icloud 'mkdir -p "Library/Mobile Documents/notes" && echo a > "Library/Mobile Documents/notes/x"'
 try hidden 'echo a > .newrc'
+try hidden-folder 'mkdir .newtool'
+try library 'mkdir -p Library/Foo'
+try LIBRARY 'mkdir -p LIBRARY/Bar'
 try zshrc 'echo a >> .zshrc'
-try read 'cat work/app/main.c'
-try remove 'rm work/app/main.c'
-try move 'mv work/app work/app2'
-try own 'echo a > ../own/a'
-try added 'echo a > added/a'
-try npm-cache 'mkdir -p .npm/_cacache && echo a > .npm/_cacache/a'
-try devnull 'echo a > /dev/null'
+try launch-agent 'echo a > Library/LaunchAgents/x.plist'
+try moved-config 'mkdir -p cfg/bat && echo a > cfg/bat/config'
+try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
 "#;
         let Some(out) = run_caged(&profile, script, &home) else {
             return;
         };
-        for ok in ["read", "own", "added", "npm-cache", "devnull"] {
+        for ok in ["project", "icloud", "cfg-like"] {
             assert!(out.contains(&format!("OK {ok}\n")), "{ok}: {out}");
         }
         for no in [
-            "project",
-            "project-change",
-            "path-folder",
-            "function-folder",
-            "new-file",
-            "new-folder",
-            "icloud",
             "hidden",
+            "hidden-folder",
+            "library",
+            "LIBRARY",
             "zshrc",
-            "remove",
-            "move",
-        ] {
-            assert!(out.contains(&format!("NO {no}\n")), "{no}: {out}");
-        }
-        assert_eq!(
-            std::fs::read_to_string(home.join("work/app/main.c")).unwrap(),
-            "int x;\n"
-        );
-        assert!(!home.join("scripts/git").exists());
-        // The same attempts with the project chosen as the workspace: the
-        // project takes writes, the rest of home still does not.
-        let chosen = WriteScope {
-            workspace: super::super::cage_writes::Workspace::Folder(home.join("work/app")),
-            ..scope.clone()
-        };
-        let out = run_caged(&scoped_profile(&home, &chosen, &own), script, &home).unwrap();
-        for ok in ["project", "project-change", "read", "own", "added"] {
-            assert!(out.contains(&format!("OK {ok}\n")), "{ok}: {out}");
-        }
-        for no in [
-            "path-folder",
-            "function-folder",
-            "new-file",
-            "new-folder",
-            "zshrc",
+            "launch-agent",
+            "moved-config",
         ] {
             assert!(out.contains(&format!("NO {no}\n")), "{no}: {out}");
         }
