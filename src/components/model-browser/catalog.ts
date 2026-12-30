@@ -12,7 +12,7 @@ import { isOllamaCloudTag } from "../../lib/model-locality";
 import { classify, type HeadroomTier } from "../../lib/hardware-profile";
 import type { SystemInfo } from "../../types";
 
-/** One curated catalog entry. Mirrors the shape ModelBrowser exports. */
+/** One curated catalog entry. */
 export interface CatalogEntry {
   id: string;
   label: string;

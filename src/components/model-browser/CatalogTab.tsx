@@ -32,7 +32,7 @@ import {
  */
 
 interface Props {
-  /** The curated catalog (ModelBrowser's `OLLAMA` const). */
+  /** The curated catalog (`OLLAMA` in ollama-catalog.ts). */
   catalog: CatalogEntry[];
   /** Locally-installed Ollama models — drives the Installed/Remove state. */
   installedOllama: ModelEntry[];
