@@ -10,6 +10,7 @@ import { createRoot, type Root } from "react-dom/client";
 const mocks = vi.hoisted(() => ({
   profile: null as { total_ram_gb: number } | null,
   drawn: [] as string[],
+  settings: {} as Record<string, unknown>,
   save: vi.fn(async (_o: { defaultPath: string }) => null as string | null),
   engine: {
     config: null as unknown,
@@ -46,9 +47,7 @@ vi.mock("../../lib/diagnostics", () => ({ logDiag: vi.fn() }));
 vi.mock("../../lib/announce", () => ({ announce: () => {} }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ save: mocks.save }));
 vi.mock("../../contexts/SettingsContext", () => {
-  const get = async () => ({
-    custom_backends: [{ id: "cb1", name: "Lab", model: "lab-7b" }],
-  });
+  const get = async () => mocks.settings;
   return { useSettingsGetter: () => get };
 });
 vi.mock("../../hooks/useHardwareProfile", () => ({
@@ -137,6 +136,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.drawn = [];
   mocks.profile = null;
+  mocks.settings = {
+    custom_backends: [{ id: "cb1", name: "Lab", model: "lab-7b" }],
+  };
   mocks.api.roundtableRunList.mockResolvedValue([]);
   localStorage.clear();
   localStorage.setItem("froglips.demoTableSeeded", "1");
@@ -321,30 +323,23 @@ describe("Table page: starting", () => {
     expect(view()).toBe("roundtable-live");
   });
 
-  it("says so when there is no model to pick", async () => {
+  it("says so when there is no model to pick, until there is one", async () => {
+    // Past the time a list of models is reused.
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 60_000 });
+    const { settings } = mocks;
+    mocks.settings = {};
     mocks.api.openrouterHasKey.mockResolvedValueOnce(false);
     mocks.api.listAllModels.mockResolvedValueOnce({ mlx: [], ollama: [] });
-    vi.resetModules();
-    vi.doMock("../../contexts/SettingsContext", () => {
-      const get = async () => ({});
-      return { useSettingsGetter: () => get };
-    });
-    const fresh = await import("../RoundtableView");
-    const provider = await import("../../lib/roundtable/run-context");
-    vi.doUnmock("../../contexts/SettingsContext");
-    await act(async () =>
-      root.render(
-        <provider.RoundtableRunProvider>
-          <fresh.RoundtableView />
-        </provider.RoundtableRunProvider>,
-      ),
-    );
-    await settle();
+    await show();
     await click(/^Tea table/);
     expect(box.querySelector('[role="alert"]')?.textContent).toContain(
       "No cloud or Ollama models found.",
     );
+    mocks.settings = settings;
+    await leavePage();
+    await comeBack();
+    expect(seatModels()).toEqual(["ollama::small", "openrouter::acme/big"]);
+    expect(box.querySelector('[role="alert"]')).toBeNull();
   });
 });
 

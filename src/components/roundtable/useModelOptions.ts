@@ -88,10 +88,11 @@ export function useModelOptions() {
             cachedOptionsAt = Date.now();
           }
           setOptions(opts);
-          if (opts.length === 0)
-            setError(
-              "No cloud or Ollama models found. Add a custom backend in Settings → Backends, or an OpenRouter key under OpenRouter (cloud) in the model library.",
-            );
+          setError(
+            opts.length > 0
+              ? null
+              : "No cloud or Ollama models found. Add a custom backend in Settings → Backends, or an OpenRouter key under OpenRouter (cloud) in the model library.",
+          );
         }
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
