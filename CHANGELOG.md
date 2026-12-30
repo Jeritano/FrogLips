@@ -86,6 +86,7 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 - Agent mode turned on by the first-run setup is still on after a restart.
 - "Saved to" no longer appears in another chat, and a wrapped code block stays
   wrapped.
+- Wrap, Save and Copy on code blocks work in Roundtable.
 - A scheduled workflow run that was due just as the app quit is made up for at
   the next start instead of being lost.
 - When one person sends two emails, each answer goes to its own email.
