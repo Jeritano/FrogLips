@@ -21,13 +21,15 @@ workspace; the browser could be redirected into the local network; a few tools
 acted without an approval of their own; text from files, pages and programs
 reached the model unmarked; API keys were stored in a plain file. Since then the
 shell runs in a macOS sandbox, every acting command checks its own one-time
-approval, outside text is fenced and scanned, and keys are in the Keychain.
+approval, outside text is fenced and scanned, and keys are in the Keychain, or
+in a file only your account can read.
 
 **Whole code.** Mostly speed and correctness: files read again for every page,
 lists and caches that only grew, work repeated on every step of a run, database
 upkeep on every message, and previews that did not match what the tool then did.
-The leftover was a file save that could follow a link swapped in at the last
-moment; every write now refuses links as it opens the file.
+The leftover was one file save, for conversations from the Table, that could
+follow a link swapped in at the last moment; it now refuses links as it opens
+the file.
 
 **Architecture.** One list of tools, one list of protected paths, and one place
 for settings, in place of copies kept in step by hand. The largest files were
