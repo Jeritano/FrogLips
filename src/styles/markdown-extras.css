@@ -1,7 +1,7 @@
 /* Markdown extras — code-block chrome (header row + copy button) and KaTeX
    math spacing. The markup is produced by the post-sanitize passes in
    src/lib/markdown.ts (wrapCodeBlocks / renderMathPlaceholders); copy-button
-   clicks are handled by a delegated listener in MessageList. Tokens only —
+   clicks are handled by hooks/useCodeBlockButtons. Tokens only —
    see styles/tokens.css. */
 
 /* ── Code block wrapper ─────────────────────────────────────────────────── */

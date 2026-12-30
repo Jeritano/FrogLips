@@ -700,8 +700,9 @@ function revealedHtml(text: string, scope: RevealScope = "all"): string {
 // header row: language label + Copy / Save / soft-wrap-toggle buttons. The
 // <button>s are built here via document.createElement — PURIFY_CONFIG
 // deliberately FORBIDs <button>, so a model can never author one; ours are
-// injected post-sanitize and carry no inline handlers (clicks are handled by a
-// delegated listener in MessageList, keeping this output a pure string).
+// injected post-sanitize and carry no inline handlers (clicks are handled by
+// hooks/useCodeBlockButtons on an element around them, keeping this output a
+// pure string).
 
 /**
  * Wrap `<pre><code>` blocks in a `.code-block` header chrome.
@@ -738,8 +739,8 @@ export function wrapCodeBlocks(root: HTMLElement | DocumentFragment): void {
       badge.title =
         "This code held characters that do not show or that change the order text is drawn in. Each is shown as a mark and left out when you copy or save the code.";
     }
-    // Button group: soft-wrap toggle, Save, Copy. All handled by the
-    // delegated listener in MessageList — no inline handlers.
+    // Button group: soft-wrap toggle, Save, Copy. All handled by
+    // hooks/useCodeBlockButtons — no inline handlers.
     const actions = doc.createElement("span");
     actions.className = "code-block-actions";
     const wrapBtn = doc.createElement("button");

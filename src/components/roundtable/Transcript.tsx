@@ -1,4 +1,6 @@
 import { memo } from "react";
+import { useCodeBlockButtons } from "../../hooks/useCodeBlockButtons";
+import { useWorkspaceRoot } from "../../hooks/useWorkspaceRoot";
 import { Markdown } from "../Markdown";
 import { ShownText } from "../ShownText";
 import type { Seat, Turn } from "../../lib/roundtable/types";
@@ -37,8 +39,9 @@ const TurnBubble = memo(function TurnBubble({ turn: t }: { turn: Turn }) {
 
 /** All turns, or `empty` while there are none. */
 export function Transcript({ turns, empty }: { turns: Turn[]; empty: string }) {
+  const onClick = useCodeBlockButtons(useWorkspaceRoot());
   return (
-    <div className="rt-transcript">
+    <div className="rt-transcript" onClick={onClick}>
       {turns.map((t) => (
         <TurnBubble key={t.id} turn={t} />
       ))}

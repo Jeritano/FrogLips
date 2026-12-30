@@ -1,7 +1,7 @@
 import { useCallback, useRef, type MouseEvent } from "react";
-import { toggleWrap } from "../../lib/code-wrap";
-import { copyShownText, shownText } from "../../lib/copy-text";
-import { saveErrorText, saveTextFile } from "../../lib/save-text-file";
+import { toggleWrap } from "../lib/code-wrap";
+import { copyShownText, shownText } from "../lib/copy-text";
+import { saveErrorText, saveTextFile } from "../lib/save-text-file";
 
 /** The code of the block a button belongs to. */
 const codeOf = (button: HTMLElement) =>
@@ -47,9 +47,10 @@ async function copy(button: HTMLElement) {
 }
 
 /**
- * Click handler for the Wrap, Save and Copy buttons of all code blocks in the
- * list. They are part of the HTML that lib/markdown.ts makes, so they have no
- * handlers of their own and show their state through their text and classes.
+ * Click handler for the Wrap, Save and Copy buttons of all code blocks inside
+ * an element; every place that shows markdown needs it. The buttons are part of
+ * the HTML that lib/markdown.ts makes, so they have no handlers of their own and
+ * show their state through their text and classes.
  */
 export function useCodeBlockButtons(workspaceRoot: string | null | undefined) {
   const workspaceRootRef = useRef(workspaceRoot);
