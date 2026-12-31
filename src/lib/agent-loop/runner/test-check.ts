@@ -18,7 +18,7 @@ const TEST_FILE =
   /(?:^|\/)(?:tests?|__tests__|specs?)\/|[._-](?:test|spec)s?\.[^/.]+$|(?:^|\/)test_[^/]*$/i;
 /** A command that runs a whole project's tests and nothing else. */
 const RUNS_ALL_TESTS =
-  /^(?:(?:npm|pnpm|yarn)(?: run)? test|cargo test|go test \.\/\.\.\.|swift test|node --test|(?:python3? -m )?pytest(?: -\w+)*|python3? -m unittest(?: discover)?)$/;
+  /^(?:(?:npm|pnpm|yarn)(?: run)? test|cargo test|go test \.\/\.\.\.|swift test|node --test|(?:python3? -m )?pytest(?: -[qvsx]+)*|python3? -m unittest(?: discover)?)$/;
 
 /** What a finished command says about itself. */
 interface ShellOutcome {

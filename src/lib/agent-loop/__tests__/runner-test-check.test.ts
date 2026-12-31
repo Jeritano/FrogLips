@@ -114,7 +114,14 @@ describe("tests before the end of a run", () => {
     await chat([[write("/p/a.ts")], [shell("npm test | tail -5")], "Done.", "Ok."]);
     expect(ran.map((r) => r[0])).toEqual(["npm test | tail -5", "npm test"]);
     ran.length = 0;
-    await chat([[shell("npm test")], [write("/p/a.ts")], "Done.", "Ok."]);
+    await chat([[write("/p/a.ts")], [shell("npm test --help")], "Done.", "Ok."]);
+    expect(ran).toHaveLength(2);
+    ran.length = 0;
+    disk = { "/p/test_a.py": "def test_a(): pass" };
+    await chat([[write("/p/a.py")], [shell("pytest -h")], "Done.", "Ok."]);
+    expect(ran.map((r) => r[0])).toEqual(["pytest -h", "pytest -q"]);
+    ran.length = 0;
+    await chat([[shell("npm test")], [write("/p/a.py")], "Done.", "Ok."]);
     expect(ran).toHaveLength(2);
   });
 
