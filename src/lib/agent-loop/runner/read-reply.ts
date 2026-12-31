@@ -108,7 +108,7 @@ export async function readReply(
     calls.length === 0 &&
     !said
   ) {
-    const end = finish(run, `Wrote ${replies.writingForModel}.`, turn);
+    const end = await conclude(run, `Wrote ${replies.writingForModel}.`, turn);
     if (end === "next turn") replies.writingForModel = null;
     return end;
   }
@@ -158,7 +158,20 @@ export async function readReply(
     );
   }
 
-  return finish(run, reply.text, turn, reply.truncated);
+  return conclude(run, reply.text, turn, reply.truncated);
+}
+
+/** The model is done. In a project with tests, they run first. */
+async function conclude(
+  run: AgentRun,
+  answer: string,
+  turn: number,
+  cut = false,
+): Promise<{ calls: ToolCall[] } | TurnEnd> {
+  const test = cut ? null : await run.tests.callBeforeEnd(run, turn);
+  if (run.opts.signal.aborted) return { answer: null };
+  if (test) return { calls: [test] };
+  return finish(run, answer + run.tests.closingNotice, turn, cut);
 }
 
 /** Tell the model something and send the next request. */

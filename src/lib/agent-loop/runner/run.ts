@@ -10,6 +10,7 @@ import type { HelperScope } from "./helpers";
 import type { Progress } from "./progress";
 import type { ReadMemory } from "./read-memory";
 import type { ReplyState } from "./read-reply";
+import type { TestCheck } from "./test-check";
 import type { Transcript } from "./transcript";
 
 /**
@@ -37,6 +38,8 @@ export interface AgentRun {
   readonly progress: Progress;
   /** Replies that led to no tool call, and what was done about them. */
   readonly replies: ReplyState;
+  /** Whether the project's tests still pass after its changes. */
+  readonly tests: TestCheck;
   /** The helpers it started. */
   readonly helpers: HelperScope;
   /** What it leaves running, stopped at its end if nobody approved it. */

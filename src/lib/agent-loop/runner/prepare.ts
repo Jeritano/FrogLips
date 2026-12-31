@@ -26,6 +26,7 @@ import { HelperScope } from "./helpers";
 import { Progress } from "./progress";
 import { ReadMemory } from "./read-memory";
 import { noRepliesYet } from "./read-reply";
+import { TestCheck } from "./test-check";
 import { endWithNotice, type AgentRun } from "./run";
 import { noApprovalsYet } from "./run-approvals";
 import {
@@ -142,6 +143,7 @@ export async function prepareRun(
     reads: new ReadMemory(),
     progress: new Progress(),
     replies: noRepliesYet(),
+    tests: new TestCheck(opts),
     helpers,
     tasks,
     fitness,

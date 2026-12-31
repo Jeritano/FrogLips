@@ -220,6 +220,9 @@ export interface AgentRunOptions {
    *  from `model` via classifyToolFitness; "weak" appends a JSON-format nudge
    *  to the system prompt to lift small/abliterated models' tool-call rate. */
   modelFitness?: import("../model-capabilities").ToolFitness;
+  /** Run the project's own tests when the model says it is done after changing
+   *  files, and let it fix what fails (runner/test-check.ts). Chats only. */
+  testBeforeDone?: boolean;
   /** Session-scoped flags: dangerous tools auto-approved if true. */
   approveAllShell?: boolean;
   approveAllWrite?: boolean;

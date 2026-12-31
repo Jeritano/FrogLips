@@ -286,6 +286,23 @@ export function AgentSettingsPanel({
         </div>
       )}
       {showAdvanced && (
+        <div className="agent-settings-row">
+          <span className="agent-settings-label">Testing:</span>
+          <label data-testid="agent-test-before-done-toggle">
+            <input
+              type="checkbox"
+              checked={agent.testBeforeDone}
+              onChange={(e) => agent.setTestBeforeDone(e.target.checked)}
+            />
+            Run the project's tests before finishing
+          </label>
+          <span className="agent-settings-hint">
+            After the agent changes files, it has to fix what fails. The test
+            command asks like any other.
+          </span>
+        </div>
+      )}
+      {showAdvanced && (
         <div className="agent-settings-row" data-testid="computer-use-row">
           <span className="agent-settings-label">Computer Use:</span>
           <label>

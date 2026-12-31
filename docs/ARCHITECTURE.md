@@ -218,6 +218,7 @@ The tool-calling loop, split into focused modules:
   - `access.ts` — what the run may call and where it may send data; `skill-context.ts` — imported skills placed in the prompt.
   - `ask-model.ts` — one request: the conversation cut to the context window, sent, and the reply read as it streams.
   - `read-reply.ts` — what a reply means: tool calls, the final answer, or a reply to ask for again (empty, unreadable, announced but not done). `steering.ts` — messages the user sends meanwhile.
+  - `test-check.ts` — before a chat ends after changing files, a `run_shell` call for the project's tests, made for the model and passed through the same gates; `test-command.ts` picks the command from a fixed set.
   - `tool-turn.ts` — the calls of one reply, in order. `prefetch.ts` runs a turn of only reads at the same time.
   - `tool-gates.ts` — every check between a tool call and the tool, top to bottom in `passGates`: permission, arguments, repeated reads, project policy, Full access and approvals given ahead, sites, the look-up of what the call acts on, and the person. Only a call that passed them all can be handed to `run-tool.ts`, which runs it and takes in its result. `run-approvals.ts` — what the person answered during the run.
   - `progress.ts` — repeated turns, failures in a row and endless research; tells the model to stop and report, then ends the run. `read-memory.ts` — results of reads still at hand, and reads repeated too often.

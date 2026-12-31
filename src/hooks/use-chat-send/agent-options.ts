@@ -103,6 +103,7 @@ export function agentRunOptions(
     fullAccess: () =>
       fullAccessOn(o.settingsNow()?.agent_full_access, workspaceRoot),
     dryRun: o.limits.dryRun,
+    testBeforeDone: agent.testBeforeDone,
     // Interactive chat is the one caller that offers imported skills and the
     // one that adds pinned skills' full text.
     injectSkills: true,

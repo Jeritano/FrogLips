@@ -94,6 +94,11 @@ export async function runToolTurn(
     noteDroppedCalls(run, `${reply.droppedCalls} additional tool call(s) you issued in the previous turn were dropped`);
     transcript.publish();
   }
+  const tested = run.tests.noteForModel();
+  if (tested) {
+    transcript.add("system", tested);
+    transcript.publish();
+  }
   const verdict = progress.afterCalls(anySucceeded);
   const end = carryOut(run, verdict);
   if (end !== "next turn") return end;

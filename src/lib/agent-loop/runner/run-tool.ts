@@ -188,6 +188,7 @@ export async function takeResult(
   run.transcript.publish();
 
   run.progress.noteCall(name, outcome);
+  run.tests.noteCall({ id: call.tc.id, name, args: call.args }, outcome, result);
   const succeeded = outcome !== "error";
   if (succeeded && REGISTRY_BY_NAME.get(name)?.sideEffect !== "read") {
     metrics.mayHaveWritten = true;

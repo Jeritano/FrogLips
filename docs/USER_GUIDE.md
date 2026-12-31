@@ -431,6 +431,17 @@ The cog button next to the Agent toggle opens a panel:
 - **Updates** — **Check now** checks for a new version, installs it and relaunches the app (from the main window only).
 - **Computer Use** — opt-in toggle for desktop control (see below). Off by default.
 
+### Tests before the agent finishes
+
+When the agent changed code and says it is done, Froglips runs that project's own tests first: `npm test` (or `pnpm`, `yarn`), `cargo test`, `go test ./...`, `swift test`, `node --test`, `pytest` or Python's `unittest`, whichever the nearest project folder has. The command asks for your approval like any other, and **No** ends it for that run.
+
+- **They pass:** the agent sums up its work and the run ends.
+- **They fail:** the agent reads the output, fixes the code and the tests run again, three times at most. If they still fail, a note under the answer says the work is not finished.
+- **They cannot run**, or take longer than 10 minutes: a note says the work is untested.
+- If test files were changed after a failure, the note names them, so you can see that the test was not simply bent to pass.
+
+It works in chats, not in Flows (a **critic** card has its own check command). Changes to text files alone do not start it, and a project without tests is left as it is. Turn it off under ⚙ **Agent settings → Advanced → Run the project's tests before finishing**.
+
 ### Computer Use (macOS desktop control)
 
 Lets the agent **see your screen and drive the mouse + keyboard** to do things no API covers — click through a native app, drag a file. When you allow a step, Froglips gives the screen back to the app that was in front before it, so clicks, typed text and key presses go there. Typed text and key presses go only to the app the approval names, never to Froglips. When the next step needs your answer, the Froglips icon in the Dock bounces. It's a perceive→act loop: the agent takes a screenshot, looks at it, performs one action, screenshots again. **Off by default**, and wrapped in independent safety gates.

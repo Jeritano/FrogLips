@@ -6,6 +6,15 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
+### Added
+
+- **Tests before the agent finishes.** When the agent changed code in a chat and
+  says it is done, Froglips runs the project's own tests, with your approval as
+  for any command. If they fail, the agent has to fix the code, three times at
+  most; if they still fail or cannot run, a note under the answer says so. It
+  also names test files changed after a failure. On by default; switch it off in
+  Agent settings.
+
 ### Fixed
 
 - When a window opens, its automatic focus no longer takes the cursor away from

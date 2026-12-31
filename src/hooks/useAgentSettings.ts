@@ -43,12 +43,36 @@ function saveDryRun(v: boolean) {
   }
 }
 
+/** On unless the user turned it off. */
+function loadTestBeforeDone(): boolean {
+  try {
+    return localStorage.getItem("agent.testBeforeDone") !== "false";
+  } catch {
+    return true;
+  }
+}
+function saveTestBeforeDone(v: boolean) {
+  try {
+    localStorage.setItem("agent.testBeforeDone", v ? "true" : "false");
+  } catch (err) {
+    logDiag({
+      level: "warn",
+      source: "chat-window",
+      message: "saveTestBeforeDone: localStorage write failed",
+      detail: err,
+    });
+  }
+}
+
 export interface AgentSettings {
   allowlist: string[];
   resetAllowlist: () => void;
   toggleAllowed: (name: string) => void;
   dryRun: boolean;
   setDryRun: (v: boolean) => void;
+  /** Run the project's tests before the agent finishes. */
+  testBeforeDone: boolean;
+  setTestBeforeDone: (v: boolean) => void;
   approveAllShell: boolean;
   setApproveAllShell: (v: boolean) => void;
   approveAllWrite: boolean;
@@ -73,6 +97,9 @@ export function useAgentSettings(): AgentSettings {
   const [approveAllShell, setApproveAllShell] = useState(false);
   const [approveAllWrite, setApproveAllWrite] = useState(false);
   const [dryRunState, setDryRunState] = useState<boolean>(() => loadDryRun());
+  const [testBeforeDone, setTestBeforeDoneState] = useState<boolean>(() =>
+    loadTestBeforeDone(),
+  );
   const [approvedShellPrefixes, setApprovedShellPrefixes] = useState<string[]>(
     [],
   );
@@ -113,6 +140,11 @@ export function useAgentSettings(): AgentSettings {
     saveDryRun(v);
   };
 
+  const setTestBeforeDone = (v: boolean) => {
+    setTestBeforeDoneState(v);
+    saveTestBeforeDone(v);
+  };
+
   const selectPreset = (id: string) => {
     setActivePresetIdState(id);
     setActivePresetId(id);
@@ -127,6 +159,8 @@ export function useAgentSettings(): AgentSettings {
     toggleAllowed,
     dryRun: dryRunState,
     setDryRun,
+    testBeforeDone,
+    setTestBeforeDone,
     approveAllShell,
     setApproveAllShell,
     approveAllWrite,
