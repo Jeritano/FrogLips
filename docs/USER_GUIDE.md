@@ -1,6 +1,6 @@
 # Froglips — User Guide
 
-Version 0.14.44 · macOS (Apple Silicon)
+Version 0.14.45 · macOS (Apple Silicon)
 
 ## 1. Install
 

@@ -6,6 +6,8 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
+## [0.14.45] — 2026-12-30
+
 ### Added
 
 - **More models run in MLX.** Froglips now also uses mlx-vlm, for model types
