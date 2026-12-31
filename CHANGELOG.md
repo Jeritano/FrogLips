@@ -6,6 +6,11 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
+### Fixed
+
+- When a window opens, its automatic focus no longer takes the cursor away from
+  where you moved it in that moment.
+
 ## [0.14.45] — 2026-12-30
 
 ### Added

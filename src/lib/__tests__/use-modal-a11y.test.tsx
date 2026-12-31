@@ -42,3 +42,31 @@ it("Escape closes only the topmost modal", async () => {
   expect(lower).toHaveBeenCalledTimes(1);
   await act(async () => root.unmount());
 });
+
+it("focuses the first control, unless focus is inside by then", async () => {
+  const frames: FrameRequestCallback[] = [];
+  const later = vi
+    .spyOn(globalThis, "requestAnimationFrame")
+    .mockImplementation((f) => frames.push(f));
+  const box = document.body.appendChild(document.createElement("div"));
+  function Two() {
+    const ref = useRef<HTMLDivElement>(null);
+    useModalA11y({ open: true, onClose: () => {}, containerRef: ref });
+    return (
+      <div ref={ref}>
+        <button>first</button>
+        <button>second</button>
+      </div>
+    );
+  }
+  const focused = () => document.activeElement?.textContent;
+  for (const moved of [false, true]) {
+    const root = createRoot(box);
+    await act(async () => root.render(<Two />));
+    if (moved) box.querySelectorAll("button")[1].focus();
+    frames.splice(0).forEach((f) => f(0));
+    expect(focused()).toBe(moved ? "second" : "first");
+    await act(async () => root.unmount());
+  }
+  later.mockRestore();
+});

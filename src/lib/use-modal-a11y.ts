@@ -64,10 +64,14 @@ export function useModalA11y(opts: {
     openerRef.current = (document.activeElement as HTMLElement | null) ?? null;
 
     // Autofocus first focusable. rAF so React has flushed the children.
+    let frame = 0;
     if (autoFocus) {
-      requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
         const root = containerRef.current;
         if (!root) return;
+        // Focus already moved inside, by a key press or the content itself:
+        // a late frame must not take it away.
+        if (root.contains(document.activeElement)) return;
         const first = root.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
         if (first) first.focus();
         else (root.setAttribute("tabindex", "-1"), root.focus());
@@ -109,6 +113,7 @@ export function useModalA11y(opts: {
 
     document.addEventListener("keydown", onKey, true);
     return () => {
+      cancelAnimationFrame(frame);
       document.removeEventListener("keydown", onKey, true);
       openModals.splice(openModals.indexOf(self), 1);
       // Restore focus to whoever opened the modal. Skipped if the opener was
