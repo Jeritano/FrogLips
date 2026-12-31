@@ -129,19 +129,28 @@ pub async fn server_status(state: State<'_, ServerHandle>) -> Result<ServerStatu
     Ok(state.status().await)
 }
 
-/// Probe for an installed MLX server by attempting `mlx_lm.server --help`.
+/// Probe for an installed MLX server by attempting its `--help`, of
+/// `mlx_lm.server` or else `mlx_vlm.server`.
 /// Returns Ok(true) if the binary is found (see `programs.rs`) and exits cleanly within
 /// the timeout; Ok(false) on missing-binary / non-zero exit / timeout. We
 /// never surface an Err here — the wizard treats "probe errored" the same
 /// as "backend unavailable" and the user can still pick a different option.
 #[tauri::command]
 pub async fn mlx_probe() -> bool {
-    const MLX_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-    let Some(program) = crate::mlx_server::server_program() else {
-        return false;
-    };
+    for engine in crate::mlx_server::Engine::ALL {
+        if let Some(program) = engine.find() {
+            if answers_help(&program).await {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn answers_help(program: &std::path::Path) -> bool {
+    const MLX_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
     // Under the model server's own sandbox and offline environment.
-    let mut cmd = crate::mlx_server::server_command(&program);
+    let mut cmd = crate::mlx_server::server_command(program);
     cmd.arg("--help")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

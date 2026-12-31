@@ -37,7 +37,7 @@ On first launch the setup wizard offers a starter model for this backend (`Qwen/
 
 1. Pick a starter model in the setup wizard (☰ → **Re-run setup wizard** opens it again). To add other models, use the model dropdown → **⬇ Browse & download models…** (see §4).
 2. Click **+ New chat** in the sidebar.
-3. If no model is running yet, pick one in the model dropdown and click **Start**. Models under **Built-in engine** run inside Froglips; the ones under **MLX / HuggingFace** need `mlx-lm`, and the Ollama ones need Ollama.
+3. If no model is running yet, pick one in the model dropdown and click **Start**. Models under **Built-in engine** run inside Froglips; the ones under **MLX / HuggingFace** need `mlx-lm`, or `mlx-vlm` for the newer types only that one knows (Froglips picks the right one and tells you when it is missing), and the Ollama ones need Ollama.
 4. The first load downloads the weights (a few GB for 1–2B-class models) and warms the model — a progress indicator tracks the download and load, and it can take a minute. After that, type and hit Enter; later loads skip the download.
 
 ## 4. The Model Library
@@ -59,16 +59,18 @@ selector at the top switches between views:
 requests down (this is also called *abliterating* a model). The button is on
 installed Hugging Face models, and in the Hugging Face search on text models
 that are not GGUF files. Froglips compares how the model reacts to requests
-models usually refuse and to ordinary ones, finds the one direction inside the
-model that means "I refuse", and takes it out of the model's weights. Nothing is
+models usually refuse and to ordinary ones, finds the few directions inside
+the model that mean "I refuse", and takes them out of the model's weights. Nothing is
 sent anywhere, and the original model stays as it is. The window shows
 ready-made copies from Hugging Face when there are any, the size to make (full,
 8-bit or 4-bit) and why a copy can't be made, for example when the model does
 not fit in memory. The work goes on when you close the library; the row at its
 top shows the progress and a **Stop** button, and at the end how many of 16 test
-requests the model refused before and how many the copy refuses. The copy is
+requests the model refused before and how many the copy refuses. A model that
+thinks is also asked to think first, since it can talk itself into refusing; a
+request counts as refused when it is turned down either way. The copy is
 listed as `froglips-local/<name>-abliterated` and runs like any other MLX model.
-It needs `mlx-lm`, as MLX models do, and a model type whose parts Froglips knows;
+It needs `mlx-lm` or `mlx-vlm`, as MLX models do, and a model type whose parts Froglips knows;
 it says so when it does not. The result differs per model, so try the copy
 before you rely on it.
 
@@ -119,7 +121,8 @@ Compare, the Table and Flows. It takes effect with your next message.
   the model's own maximum is known.
 - **Thinking** — how long a reasoning model thinks before it answers: **Off**,
   or the levels the model offers, with **Full** as its highest. Less is faster.
-  Shown for Ollama models that report that they can think; a cloud model has
+  Shown for Ollama models that report that they can think and for MLX models
+  whose chat format has a switch or levels for it; a cloud model has
   **Off** only when it lists it. Some models still think for a moment with
   **Off**.
 

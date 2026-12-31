@@ -136,7 +136,12 @@ fn gui_path(inherited: &str, home: Option<&std::path::Path>) -> String {
         add(p.to_string());
     }
     if let Some(home) = home {
-        for sub in [".local/bin", ".cargo/bin", ".venvs/mlx/bin"] {
+        for sub in [
+            ".local/bin",
+            ".cargo/bin",
+            ".venvs/mlx/bin",
+            ".venvs/mlx-vlm/bin",
+        ] {
             add(home.join(sub).to_string_lossy().into_owned());
         }
     }

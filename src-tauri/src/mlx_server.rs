@@ -1,10 +1,13 @@
 //! Launches the app's own MLX model server and talks to it.
 //!
-//! The stock `mlx_lm.server` runs under a small embedded Python guard
-//! (`mlx_guard.py`). Each launch gets a fresh secret and a port picked by the
-//! kernel; the guard refuses every request without that secret, from another
-//! browser origin, or for another model. The child runs offline, with a minimal
-//! environment, inside the credential sandbox, and exits when the app does.
+//! Two servers run MLX models, and the app picks one by the model's type (see
+//! [`Engine`]): `mlx_lm.server`, and `mlx_vlm.server` for the types only that
+//! one knows. Each runs under a small embedded Python guard
+//! (`mlx_guard_base.py` with `mlx_guard.py` or `mlx_vlm_guard.py`). Each launch
+//! gets a fresh secret and a port picked by the kernel; the guard refuses every
+//! request without that secret, from another browser origin, or for another
+//! model. The child runs offline, with a minimal environment, inside the
+//! credential sandbox, and exits when the app does.
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -18,7 +21,177 @@ use tokio::process::{Child, Command};
 
 pub const MLX_HOST: &str = "127.0.0.1";
 
-const GUARD: &str = include_str!("mlx_guard.py");
+const GUARD_BASE: &str = include_str!("mlx_guard_base.py");
+const LM_GUARD: &str = include_str!("mlx_guard.py");
+const VLM_GUARD: &str = include_str!("mlx_vlm_guard.py");
+
+/// The servers that run MLX models. The app shows both as MLX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Engine {
+    Lm,
+    /// Knows newer model types and models that see images.
+    Vlm,
+}
+
+impl Engine {
+    pub(crate) const ALL: [Self; 2] = [Self::Lm, Self::Vlm];
+
+    pub(crate) fn program(self) -> &'static str {
+        match self {
+            Self::Lm => "mlx_lm.server",
+            Self::Vlm => "mlx_vlm.server",
+        }
+    }
+
+    /// Its Python package.
+    fn package(self) -> &'static str {
+        match self {
+            Self::Lm => "mlx_lm",
+            Self::Vlm => "mlx_vlm",
+        }
+    }
+
+    /// The app's own environment for it, in the home folder. They are apart:
+    /// each needs its own version of MLX.
+    pub(crate) fn home_dir(self) -> &'static str {
+        match self {
+            Self::Lm => ".venvs/mlx",
+            Self::Vlm => ".venvs/mlx-vlm",
+        }
+    }
+
+    fn install_command(self) -> &'static str {
+        match self {
+            Self::Lm => {
+                "python3 -m venv ~/.venvs/mlx && ~/.venvs/mlx/bin/pip install mlx-lm"
+            }
+            Self::Vlm => {
+                "python3 -m venv ~/.venvs/mlx-vlm && ~/.venvs/mlx-vlm/bin/pip install mlx-vlm==0.8.6"
+            }
+        }
+    }
+
+    fn guard(self) -> String {
+        let own = match self {
+            Self::Lm => LM_GUARD,
+            Self::Vlm => VLM_GUARD,
+        };
+        format!("{GUARD_BASE}\n\n{own}")
+    }
+
+    /// Its server, the app's own environment first (see `programs.rs`).
+    pub(crate) fn find(self) -> Option<PathBuf> {
+        crate::programs::find(self.program())
+    }
+
+    fn script(self) -> Result<PathBuf> {
+        self.find().ok_or_else(|| {
+            let own =
+                dirs::home_dir().map(|h| h.join(self.home_dir()).join("bin").join(self.program()));
+            anyhow!(crate::programs::not_found_message(
+                self.program(),
+                own.as_deref(),
+                &format!("Install it with: {}", self.install_command()),
+            ))
+        })
+    }
+
+    /// Whether this server, run by `python`, knows models of `kind` (the
+    /// `model_type` of a model's settings). None when its files are not where
+    /// an environment keeps them.
+    fn knows(self, python: &Path, kind: &str) -> Option<bool> {
+        let package = package_dir(python, self.package())?;
+        let models = package.join("models");
+        if !models.is_dir() {
+            return None;
+        }
+        let named = kind
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            && !kind.starts_with('.');
+        Some(
+            named
+                && (models.join(format!("{kind}.py")).is_file()
+                    || models.join(kind).join("__init__.py").is_file()
+                    || renamed(&package.join("utils.py"), kind)),
+        )
+    }
+}
+
+/// `package` in the environment `python` belongs to.
+fn package_dir(python: &Path, package: &str) -> Option<PathBuf> {
+    let lib = python.parent()?.parent()?.join("lib");
+    std::fs::read_dir(lib)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("python3"))
+        .map(|e| e.path().join("site-packages").join(package))
+        .find(|p| p.is_dir())
+}
+
+/// Whether the server loads `kind` with the code of another type: it lists
+/// those in `MODEL_REMAPPING`.
+fn renamed(utils: &Path, kind: &str) -> bool {
+    const SOURCE_CAP: u64 = 4 * 1024 * 1024;
+    let Ok(source) = crate::util::read_capped(utils, SOURCE_CAP) else {
+        return false;
+    };
+    let source = String::from_utf8_lossy(&source);
+    let Some((_, table)) = source.split_once("\nMODEL_REMAPPING = {") else {
+        return false;
+    };
+    let table = table.split('}').next().unwrap_or_default();
+    table
+        .lines()
+        .any(|l| l.trim_start().starts_with(&format!("\"{kind}\":")))
+}
+
+/// The server that runs a model of `kind`, and its script.
+fn engine_for(repo: &str, kind: Option<&str>) -> Result<(Engine, PathBuf)> {
+    let installed: Vec<(Engine, PathBuf)> = Engine::ALL
+        .into_iter()
+        .filter_map(|e| Some((e, e.find()?)))
+        .collect();
+    if installed.is_empty() {
+        Engine::Lm.script()?;
+    }
+    let pythons = installed
+        .iter()
+        .map(|(e, script)| Ok((*e, python_for(script)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let chosen = choose(repo, kind, &pythons)?;
+    let script = installed.into_iter().find(|(e, _)| *e == chosen);
+    script.context("the MLX server is gone")
+}
+
+/// mlx-lm unless it does not know the type, else mlx-vlm, of the `installed`
+/// ones with the Python each runs under.
+fn choose(repo: &str, kind: Option<&str>, installed: &[(Engine, PathBuf)]) -> Result<Engine> {
+    let knows = |(engine, python): &&(Engine, PathBuf)| {
+        kind.is_none_or(|k| engine.knows(python, k).unwrap_or(true))
+    };
+    match installed.iter().find(knows) {
+        Some((engine, _)) => Ok(*engine),
+        None => Err(not_known(repo, kind.unwrap_or_default(), installed)),
+    }
+}
+
+fn not_known(repo: &str, kind: &str, installed: &[(Engine, PathBuf)]) -> anyhow::Error {
+    let missing = Engine::ALL
+        .into_iter()
+        .rev()
+        .find(|e| !installed.iter().any(|(i, _)| i == e));
+    match missing {
+        Some(engine) => anyhow!(
+            "\"{repo}\" is a type of model ({kind}) that needs another part of MLX. Install it with: {}",
+            engine.install_command()
+        ),
+        None => anyhow!(
+            "MLX does not support this type of model yet ({kind}), so \"{repo}\" cannot be started. \
+             A newer version of MLX may: ~/.venvs/mlx-vlm/bin/pip install -U mlx-vlm"
+        ),
+    }
+}
 
 /// Reads one JSON line (guard source, secret, limits) from stdin and runs it,
 /// so neither the secret nor the source appears in the process arguments.
@@ -48,24 +221,29 @@ fn guarded(mut cmd: Command) -> Command {
     cmd
 }
 
-/// The part of the guard every program that opens a model starts with: the
-/// channel to the app, and only installed Python runs.
-pub(crate) fn guard_rules() -> &'static str {
-    GUARD.split(GUARD_SERVES).next().unwrap_or(GUARD)
+/// The part of a server's guard every program that opens a model starts with:
+/// the channel to the app, and only installed Python runs.
+pub(crate) fn guard_rules(engine: Engine) -> String {
+    let guard = engine.guard();
+    let rules = guard.split(GUARD_SERVES).next();
+    rules.unwrap_or_default().to_string()
 }
 
 /// First line of the guard's part for the server only.
 const GUARD_SERVES: &str = "# ── Only the started model loads";
 
-/// The Python that has mlx-lm.
-pub(crate) fn installed_python() -> Result<PathBuf> {
-    python_for(&server_script()?)
+/// The Python that has this server.
+#[cfg(test)]
+pub(crate) fn installed_python(engine: Engine) -> Result<PathBuf> {
+    python_for(&engine.script()?)
 }
 
-/// [`installed_python`], once the model may be loaded.
-pub(crate) fn model_python(hub: &Path, model: &str) -> Result<PathBuf> {
-    check_model(hub, model)?;
-    installed_python()
+/// The server that knows the model and its Python, once the model may be
+/// loaded.
+pub(crate) fn model_python(hub: &Path, model: &str) -> Result<(Engine, PathBuf)> {
+    let kind = check_model(hub, model)?;
+    let (engine, script) = engine_for(model, kind.as_deref())?;
+    Ok((engine, python_for(&script)?))
 }
 
 /// A model server child. Dropping it stops the server and every process that
@@ -288,10 +466,10 @@ fn read_model_json(path: &Path) -> ModelJson {
 /// The settings files a start reads, by name.
 const MODEL_JSON_FILES: &[&str] = &["config.json", "model.safetensors.index.json"];
 
-/// Errors unless `repo` is a valid id, is on disk, and can be loaded without
-/// running code that ships inside the model. The guard applies the same rule
-/// while loading.
-pub fn check_model(hub: &Path, repo: &str) -> Result<()> {
+/// The model's type (`model_type`), or an error unless `repo` is a valid id, is
+/// on disk, and can be loaded without running code that ships inside the model.
+/// The guard applies the same rule while loading.
+pub fn check_model(hub: &Path, repo: &str) -> Result<Option<String>> {
     crate::commands::validate_hf_repo(repo).map_err(|e| anyhow!("\"{repo}\": {e}"))?;
     // Never read a model while its files are still being written.
     if crate::download_registry::is_active(repo) {
@@ -318,10 +496,13 @@ pub fn check_model(hub: &Path, repo: &str) -> Result<()> {
     if config.get("model_file").is_some_and(|f| !f.is_null()) {
         bail!(
             "\"{repo}\" needs to run its own Python code, so Froglips will not load it. \
-             Choose a version that mlx-lm supports directly"
+             Choose a version that MLX supports directly"
         );
     }
-    Ok(())
+    Ok(config
+        .get("model_type")
+        .and_then(|t| t.as_str())
+        .map(Into::into))
 }
 
 /// Whether the cached snapshot has its config, tokenizer and every weight file.
@@ -394,22 +575,6 @@ fn has_all_weights(dir: &Path, names: &[String], has: impl Fn(&str) -> bool) -> 
 }
 
 /* ── Finding Python ───────────────────────────────────────────────────── */
-
-fn server_script() -> Result<PathBuf> {
-    server_program().ok_or_else(|| {
-        let own = dirs::home_dir().map(|h| h.join(".venvs/mlx/bin/mlx_lm.server"));
-        anyhow!(crate::programs::not_found_message(
-            "mlx_lm.server",
-            own.as_deref(),
-            "Install it with: python3 -m venv ~/.venvs/mlx && ~/.venvs/mlx/bin/pip install mlx-lm",
-        ))
-    })
-}
-
-/// `mlx_lm.server`, the app's own environment first (see `programs.rs`).
-pub(crate) fn server_program() -> Option<PathBuf> {
-    crate::programs::find("mlx_lm.server")
-}
 
 fn which(name: &str) -> Option<PathBuf> {
     crate::programs::find(name)
@@ -584,11 +749,16 @@ fn python_command(python: &Path, hub: &Path) -> Command {
     cmd
 }
 
-/// Cached `--help` text of the installed server, used to pass only flags it
-/// knows. Cached on success only, so installing mlx-lm later is picked up.
-async fn server_help(python: &Path, script: &Path, hub: &Path) -> String {
-    static HELP: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
-    HELP.get_or_try_init(|| async {
+/// Cached `--help` text of an installed server, used to pass only flags it
+/// knows. Cached on success only, so installing it later is picked up.
+async fn server_help(engine: Engine, python: &Path, script: &Path, hub: &Path) -> String {
+    static LM: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    static VLM: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    let help = match engine {
+        Engine::Lm => &LM,
+        Engine::Vlm => &VLM,
+    };
+    help.get_or_try_init(|| async {
         let mut cmd = python_command(python, hub);
         cmd.arg("-E").arg(script).arg("--help").stdin(Stdio::null());
         let _leftovers = Leftovers::of(&cmd);
@@ -628,7 +798,7 @@ impl LaunchOptions {
 /// Tuning flags, each only if the installed server lists it in `--help`:
 /// larger prefill steps (faster first token), a bounded prompt cache, draft
 /// decoding, and the default reply length.
-fn server_flags(help: &str, options: &LaunchOptions) -> Vec<String> {
+fn server_flags(engine: Engine, help: &str, options: &LaunchOptions) -> Vec<String> {
     let mut flags: Vec<String> = Vec::new();
     let mut add = |flag: &str, value: &str| {
         let known = help.contains(flag);
@@ -637,22 +807,38 @@ fn server_flags(help: &str, options: &LaunchOptions) -> Vec<String> {
         }
         known
     };
-    add("--prefill-step-size", "4096");
-    add("--prompt-cache-size", "20");
-    add("--prompt-cache-bytes", "32G");
-    if let Some(draft) = &options.draft_model {
-        if add("--draft-model", draft) {
-            add("--num-draft-tokens", "3");
+    // How much of a prompt is read at a time. mlx-vlm reads fastest with 2048
+    // (measured on an M5 Max: 910 tokens/s, against 761 with 4096).
+    let read = if engine == Engine::Vlm {
+        "2048"
+    } else {
+        "4096"
+    };
+    add("--prefill-step-size", read);
+    if engine == Engine::Lm {
+        add("--prompt-cache-size", "20");
+        add("--prompt-cache-bytes", "32G");
+        // A draft model for mlx-lm is not one mlx-vlm can use.
+        if let Some(draft) = &options.draft_model {
+            if add("--draft-model", draft) {
+                add("--num-draft-tokens", "3");
+            }
         }
     }
     if let Some(max) = options.max_tokens {
         add("--max-tokens", &max.to_string());
+    }
+    // Its models would not think unless each request asked for it; mlx-lm
+    // leaves that to the model.
+    if engine == Engine::Vlm && help.contains("--enable-thinking") {
+        flags.push("--enable-thinking".into());
     }
     flags
 }
 
 /// A checked launch: the model may be loaded and its server can be started.
 pub struct Launch {
+    engine: Engine,
     python: PathBuf,
     hub: PathBuf,
     pub model: String,
@@ -664,10 +850,11 @@ pub struct Launch {
 /// load. Starts nothing.
 pub async fn prepare(model: &str, options: &LaunchOptions) -> Result<Launch> {
     let hub = crate::models::hf_hub_dir();
-    check_model(&hub, model)?;
-    let script = server_script()?;
+    let kind = check_model(&hub, model)?;
+    let (engine, script) = engine_for(model, kind.as_deref())?;
     let python = python_for(&script)?;
-    let flags = server_flags(&server_help(&python, &script, &hub).await, options);
+    let help = server_help(engine, &python, &script, &hub).await;
+    let flags = server_flags(engine, &help, options);
     let draft = options
         .draft_model
         .clone()
@@ -676,6 +863,7 @@ pub async fn prepare(model: &str, options: &LaunchOptions) -> Result<Launch> {
         check_model(&hub, draft).context("The draft model chosen in Settings cannot be used")?;
     }
     Ok(Launch {
+        engine,
         python,
         hub,
         model: model.to_string(),
@@ -691,7 +879,7 @@ impl Launch {
     pub async fn spawn(&self) -> Result<(ServerChild, String)> {
         let token = random_hex()?;
         let boot = serde_json::json!({
-            "source": GUARD,
+            "source": self.engine.guard(),
             "token": &token,
             "origins": app_origins(),
             "model": &self.model,
@@ -836,6 +1024,98 @@ def load_config(path):
     return json.loads((path / "config.json").read_text())
 "#;
 
+    /// Stand-ins for mlx_vlm and the web server it runs on.
+    const VLM_APP: &str = r#"
+import json, os, pathlib
+from .. import utils
+
+class ModelLoadCancelled(Exception):
+    pass
+
+def _get_cached_model(model_path, adapter_path=None, *, model_kind="auto", revision=None):
+    root = pathlib.Path(os.environ["HF_HUB_CACHE"]) / ("models--" + model_path.replace("/", "--"))
+    path = root / "snapshots" / (root / "refs" / "main").read_text()
+    utils.load_config(path)
+    extra = path / "extra.py"
+    if extra.exists():
+        exec(compile(extra.read_text(), str(extra), "exec"), {})
+
+async def app(scope, receive, respond):
+    body = json.loads((await receive())["body"])
+    if body.get("seed"):
+        _get_cached_model("test/other")
+    data = json.dumps({"body": body, "env": dict(os.environ), "path": scope["path"]}).encode()
+    headers = [(b"access-control-allow-origin", b"*"), (b"content-length", str(len(data)).encode())]
+    await respond({"type": "http.response.start", "status": 200, "headers": headers})
+    await respond({"type": "http.response.body", "body": data})
+"#;
+
+    const VLM_CLI: &str = r#"
+import argparse, threading
+import uvicorn
+from . import app
+
+def main():
+    parser = argparse.ArgumentParser()
+    for flag in ("--model", "--host", "--port"):
+        parser.add_argument(flag)
+    args = parser.parse_args()
+    threading.Thread(target=app._get_cached_model, args=(args.model,), daemon=True).start()
+    uvicorn.run(app.app, host=args.host, port=args.port)
+"#;
+
+    const UVICORN: &str = r#"
+import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class Config:
+    def __init__(self, app, **options):
+        self.app = app
+
+class Server:
+    started = False
+
+    def __init__(self, config):
+        self.app = config.app
+
+    def run(self, sockets):
+        app = self.app
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                sent = []
+
+                async def receive():
+                    return {"type": "http.request", "body": body, "more_body": False}
+
+                async def respond(message):
+                    sent.append(message)
+
+                headers = [(k.lower().encode(), v.encode()) for k, v in self.headers.items()]
+                scope = {"type": "http", "method": self.command, "path": self.path, "headers": headers}
+                try:
+                    asyncio.run(app(scope, receive, respond))
+                except ValueError as e:
+                    return self.send_error(500, str(e))
+                self.send_response(sent[0]["status"])
+                for k, v in sent[0]["headers"]:
+                    self.send_header(k.decode(), v.decode())
+                self.end_headers()
+                self.wfile.write(sent[1]["body"])
+
+            do_GET = do_POST = do_PUT = do_OPTIONS = answer
+
+        server = ThreadingHTTPServer(sockets[0].getsockname(), Handler, bind_and_activate=False)
+        server.socket = sockets[0]
+        server.server_activate()
+        self.started = True
+        server.serve_forever()
+
+def run(*args, **options):
+    raise RuntimeError("started without the guard")
+"#;
+
     pub(crate) struct Fixture {
         dir: tempfile::TempDir,
         python: PathBuf,
@@ -861,6 +1141,18 @@ def load_config(path):
             std::fs::write(package.join("__init__.py"), "").unwrap();
             std::fs::write(package.join("server.py"), SERVER).unwrap();
             std::fs::write(package.join("utils.py"), UTILS).unwrap();
+            for (file, source) in [
+                ("mlx_vlm/__init__.py", ""),
+                ("mlx_vlm/utils.py", UTILS),
+                ("mlx_vlm/server/__init__.py", ""),
+                ("mlx_vlm/server/app.py", VLM_APP),
+                ("mlx_vlm/server/cli.py", VLM_CLI),
+                ("uvicorn/__init__.py", UVICORN),
+            ] {
+                let file = package.with_file_name(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, source).unwrap();
+            }
             let f = Self {
                 python: venv.join("bin/python3"),
                 package,
@@ -886,12 +1178,36 @@ def load_config(path):
             write_model(&self.hub(), repo, config, files);
         }
 
+        pub(crate) fn launch_vlm(&self, model: &str) -> Launch {
+            Launch {
+                engine: Engine::Vlm,
+                ..self.launch(model, None)
+            }
+        }
+
+        /// A server's package holds these models and other names for them.
+        pub(crate) fn add_types(&self, engine: Engine, models: &[&str], renamed: &str) -> PathBuf {
+            let package = self.package.with_file_name(engine.package());
+            std::fs::create_dir_all(package.join("models")).unwrap();
+            for m in models {
+                let file = package.join("models").join(m);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "").unwrap();
+            }
+            let source = format!(
+                "{UTILS}\nMODEL_REMAPPING = {{\n{renamed}\n}}\nOTHER = {{\n    \"no\": 1,\n}}\n"
+            );
+            std::fs::write(package.join("utils.py"), source).unwrap();
+            self.python.clone()
+        }
+
         pub(crate) fn launch(&self, model: &str, draft: Option<&str>) -> Launch {
             let mut flags = Vec::new();
             if let Some(d) = draft {
                 flags.extend(["--draft-model".to_string(), d.to_string()]);
             }
             Launch {
+                engine: Engine::Lm,
                 python: self.python.clone(),
                 hub: self.hub(),
                 model: model.into(),
@@ -1129,9 +1445,155 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mlx_vlm_only_chats_with_the_started_model() {
+        let Some(f) = Fixture::new() else { return };
+        let (mut child, server) = serve(f.launch_vlm("test/plain")).await;
+        assert!(server.is_ours().await);
+        let send = |method: Method, path: &str, headers: &[(&str, &str)], body: String| {
+            let mut r = loopback_client()
+                .request(method, format!("{}{path}", server.base_url()))
+                .body(body);
+            for (k, v) in headers {
+                r = r.header(*k, *v);
+            }
+            async move { r.send().await.unwrap() }
+        };
+        let bearer = format!("Bearer {}", server.token());
+        let auth = ("Authorization", bearer.as_str());
+        let ours = ("Origin", "tauri://localhost");
+        let chat = "/v1/chat/completions";
+        let with = |extra: &str| format!(r#"{{"messages": []{extra}}}"#);
+        let saying =
+            |part: &str| format!(r#"{{"messages": [{{"role": "user", "content": [{part}]}}]}}"#);
+
+        let body = r#", "model": "test/plain", "chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "low"}"#;
+        let ok = send(Method::POST, chat, &[auth, ours], with(body)).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let allowed: Vec<_> = ok
+            .headers()
+            .get_all("access-control-allow-origin")
+            .iter()
+            .collect();
+        assert_eq!(allowed, ["tauri://localhost"]);
+        let answer: serde_json::Value = ok.json().await.unwrap();
+        assert_eq!(
+            answer["body"],
+            serde_json::json!({
+                "messages": [], "model": "test/plain", "context_management": [],
+                "enable_thinking": true, "reasoning_effort": "low",
+            })
+        );
+        assert_eq!(answer["env"]["APC_DISK_ENABLED"], "0");
+        assert_eq!(answer["env"]["HF_HUB_OFFLINE"], "1");
+        let image = r#"{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}"#;
+        let ok = send(Method::POST, chat, &[auth], saying(image)).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let pre = send(Method::OPTIONS, chat, &[ours], String::new()).await;
+        assert_eq!(pre.status(), StatusCode::NO_CONTENT);
+
+        let refused = [
+            (chat, vec![], with(""), 401),
+            ("/docs", vec![], with(""), 401),
+            (chat, vec![("Authorization", "Bearer wrong")], with(""), 401),
+            (chat, vec![auth, ("Origin", "null")], with(""), 403),
+            (chat, vec![auth, ("Host", "example.com")], with(""), 403),
+            ("/v1/responses", vec![auth], with(""), 404),
+            ("/unload", vec![auth], with(""), 404),
+            ("/v1/chat/completions/", vec![auth], with(""), 404),
+            (chat, vec![auth], with(r#", "model": "test/other""#), 409),
+            (
+                chat,
+                vec![auth],
+                with(r#", "draft_model": "test/other""#),
+                409,
+            ),
+            (chat, vec![auth], with(r#", "adapter_path": "/tmp/a""#), 409),
+            (
+                chat,
+                vec![auth],
+                with(r#", "context_management": [1]"#),
+                400,
+            ),
+            (
+                chat,
+                vec![auth],
+                with(r#", "chat_template_kwargs": {"tools": 1}"#),
+                400,
+            ),
+            (chat, vec![auth], "[]".into(), 400),
+            (chat, vec![auth], "{}".into(), 400),
+            (
+                chat,
+                vec![auth],
+                saying(r#"{"type": "image_url", "image_url": {"url": "/etc/hosts"}}"#),
+                400,
+            ),
+            (
+                chat,
+                vec![auth],
+                saying(r#"{"type": "image_url", "image_url": {"url": "http://127.0.0.1/a.png"}}"#),
+                400,
+            ),
+            (
+                chat,
+                vec![auth],
+                saying(r#"{"type": "input_audio", "input_audio": {"data": "/etc/hosts"}}"#),
+                400,
+            ),
+            // The server itself asks for another model.
+            (chat, vec![auth], with(r#", "seed": 1"#), 500),
+        ];
+        for (path, headers, body, expected) in refused {
+            let resp = send(Method::POST, path, &headers, body.clone()).await;
+            assert_eq!(resp.status().as_u16(), expected, "{path} {body}");
+        }
+        for method in [Method::GET, Method::PUT] {
+            let resp = send(method, "/v1/models", &[auth], String::new()).await;
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        }
+
+        drop(child.stdin.take());
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the server outlived the app")
+            .unwrap();
+    }
+
+    #[test]
+    fn the_server_that_knows_the_type_runs_the_model() {
+        let Some(f) = Fixture::new() else { return };
+        let python = f.add_types(Engine::Lm, &["llama.py"], "    \"mistral\": \"llama\",");
+        f.add_types(
+            Engine::Vlm,
+            &["llama/__init__.py", "qwen4_moe/__init__.py", "drafts/x.py"],
+            "    \"seer\": \"llama\",  # another name",
+        );
+        let both = [(Engine::Lm, python.clone()), (Engine::Vlm, python.clone())];
+        let pick = |kind, installed: &[(Engine, PathBuf)]| choose("a/b", kind, installed);
+        for (kind, engine) in [
+            (Some("llama"), Engine::Lm),
+            (Some("mistral"), Engine::Lm),
+            (None, Engine::Lm),
+            (Some("qwen4_moe"), Engine::Vlm),
+            (Some("seer"), Engine::Vlm),
+        ] {
+            assert_eq!(pick(kind, &both).unwrap(), engine, "{kind:?}");
+        }
+        assert_eq!(pick(Some("llama"), &both[1..]).unwrap(), Engine::Vlm);
+        for kind in ["unheard_of", "drafts", "no", "../models/llama", "."] {
+            let e = pick(Some(kind), &both).unwrap_err().to_string();
+            assert!(e.contains("does not support"), "{kind}: {e}");
+        }
+        let e = pick(Some("qwen4_moe"), &both[..1]).unwrap_err().to_string();
+        assert!(e.contains("pip install mlx-vlm"), "{e}");
+    }
+
+    #[tokio::test]
     async fn code_inside_a_model_never_runs() {
         let Some(f) = Fixture::new() else { return };
         for launch in [
+            f.launch_vlm("test/own-code"),
+            f.launch_vlm("test/hidden-code"),
             f.launch("test/own-code", None),
             f.launch("test/hidden-code", None),
             f.launch("test/plain", Some("test/own-code")),
@@ -1274,10 +1736,10 @@ mod tests {
         assert!(!seen.await.unwrap().contains("the-launch-secret"));
     }
 
-    /// Runs against the installed mlx-lm when pointed at a hub with a small
-    /// model: FROGLIPS_TEST_MLX_HUB=<hub> FROGLIPS_TEST_MLX_MODEL=<org/name>.
+    /// Runs against the installed server for the model's type when pointed at a
+    /// hub with a small model: FROGLIPS_TEST_MLX_HUB=<hub> FROGLIPS_TEST_MLX_MODEL=<org/name>.
     #[tokio::test]
-    async fn the_installed_mlx_lm_serves_through_the_guard() {
+    async fn the_installed_server_serves_through_the_guard() {
         let (Some(hub), Ok(model)) = (
             std::env::var_os("FROGLIPS_TEST_MLX_HUB"),
             std::env::var("FROGLIPS_TEST_MLX_MODEL"),
@@ -1285,13 +1747,18 @@ mod tests {
             return;
         };
         let hub = PathBuf::from(hub);
-        check_model(&hub, &model).unwrap();
-        let script = server_script().unwrap();
+        let kind = check_model(&hub, &model).unwrap();
+        let (engine, script) = engine_for(&model, kind.as_deref()).unwrap();
         let python = python_for(&script).unwrap();
-        let help = server_help(&python, &script, &hub).await;
-        let flags = server_flags(&help, &LaunchOptions::default());
-        assert!(flags.contains(&"--prompt-cache-size".to_string()), "{help}");
+        let help = server_help(engine, &python, &script, &hub).await;
+        let flags = server_flags(engine, &help, &LaunchOptions::default());
+        let own = match engine {
+            Engine::Lm => "--prompt-cache-size",
+            Engine::Vlm => "--enable-thinking",
+        };
+        assert!(flags.contains(&own.to_string()), "{help}");
         let (_child, server) = serve(Launch {
+            engine,
             python,
             hub,
             model: model.clone(),
@@ -1498,12 +1965,25 @@ mod tests {
             draft_model: Some("org/small".into()),
             max_tokens: Some(4096),
         };
-        assert!(server_flags("", &options).is_empty());
-        let flags = server_flags("--draft-model X --max-tokens N", &options);
+        assert!(server_flags(Engine::Lm, "", &options).is_empty());
+        assert!(server_flags(Engine::Vlm, "", &options).is_empty());
+        let help = "--draft-model X --max-tokens N --enable-thinking";
         assert_eq!(
-            flags,
+            server_flags(Engine::Lm, help, &options),
             ["--draft-model", "org/small", "--max-tokens", "4096"]
         );
+        // The draft model of the settings is one for mlx-lm.
+        assert_eq!(
+            server_flags(Engine::Vlm, help, &options),
+            ["--max-tokens", "4096", "--enable-thinking"]
+        );
+        // Each reads prompts in the steps it is fastest with.
+        for (engine, step) in [(Engine::Lm, "4096"), (Engine::Vlm, "2048")] {
+            assert_eq!(
+                server_flags(engine, "--prefill-step-size N", &LaunchOptions::default()),
+                ["--prefill-step-size", step]
+            );
+        }
     }
 
     #[tokio::test]

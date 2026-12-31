@@ -28,9 +28,11 @@ export function contextSizes(max: number, ...also: number[]): number[] {
 }
 
 /** The thinking choices besides leaving the model to itself. */
-export function thinkingChoices(levels: string[], hosted: boolean): string[] {
-  // Ollama can switch thinking off for any model it runs here.
-  return hosted || levels.includes("off") ? levels : ["off", ...levels];
+export function thinkingChoices(
+  levels: string[],
+  canSwitchOff: boolean,
+): string[] {
+  return !canSwitchOff || levels.includes("off") ? levels : ["off", ...levels];
 }
 
 export function thinkingLabel(level: string, levels: string[]): string {
@@ -71,7 +73,11 @@ export function ModelOptionsPicker({ backend, model, running }: Props) {
   const hosted = isHosted(model, backend);
   const usual = defaultWindowTokens(model, backend);
   const sizes = contextSizes(details.max, usual, mine.context_tokens ?? usual);
-  const levels = thinkingChoices(details.levels, hosted);
+  // Ollama can switch thinking off for any model it runs here.
+  const levels = thinkingChoices(
+    details.levels,
+    backend === "ollama" && !hosted,
+  );
 
   const change = async (patch: ModelOptions) => {
     setFailed(null);
@@ -120,7 +126,7 @@ export function ModelOptionsPicker({ backend, model, running }: Props) {
             ))}
         </select>
       )}
-      {details.thinks && (
+      {details.thinks && levels.length > 0 && (
         <select
           data-testid="thinking-select"
           className="model-option-select"

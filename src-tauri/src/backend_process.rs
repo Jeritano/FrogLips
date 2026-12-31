@@ -540,8 +540,8 @@ impl ServerState {
         }
         *self.start_failure.lock() = Some(format!(
             "The MLX server for \"{model}\" did not prove that Froglips started it (port {port}), \
-             so it was stopped. Update Froglips, or install the tested version with: \
-             pip install mlx-lm==0.31.3"
+             so it was stopped. Update Froglips, or install the tested versions: \
+             mlx-lm 0.31.3 and mlx-vlm 0.8.6"
         ));
         if let Some(child) = guard.as_mut().and_then(|s| s.child.as_mut()) {
             kill_child(child).await;

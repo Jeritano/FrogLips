@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use anyhow::{anyhow, bail, Context, Result};
 use tauri::Emitter;
 
-use crate::mlx_server;
+use crate::mlx_server::{self, Engine};
 
 const SCRIPT: &str = include_str!("abliterate.py");
 pub const PROGRESS_EVENT: &str = "abliterate-progress";
@@ -290,8 +290,8 @@ async fn run(app: &tauri::AppHandle, source: &str, bits: Option<u8>) -> Result<O
         j.target.clone_from(&plan.target);
     });
     let hub = crate::models::hf_hub_dir();
-    let python = mlx_server::model_python(&hub, source)?;
-    let copy = make(&python, &hub, source, bits, |step, done, total| {
+    let (engine, python) = mlx_server::model_python(&hub, source)?;
+    let copy = make(engine, &python, &hub, source, bits, |step, done, total| {
         update(app, |j| {
             j.step = step;
             j.done = done;
@@ -356,6 +356,7 @@ impl Copy {
 }
 
 async fn make(
+    engine: Engine,
     python: &Path,
     hub: &Path,
     source: &str,
@@ -365,7 +366,7 @@ async fn make(
     let from = crate::models::hf_snapshot_dir(hub, source).context("the model is not here")?;
     let dir = Making::new(hub)?;
     let boot = serde_json::json!({
-        "source": format!("{}{SCRIPT}", mlx_server::guard_rules()),
+        "source": format!("{}{SCRIPT}", mlx_server::guard_rules(engine)),
         "token": "",
         "origins": [],
         "model": source,
@@ -486,7 +487,7 @@ mod tests {
             }
         );
         let Report::Done(outcome) = read(
-            r#"{"event":"done","asked":16,"refused_before":15,"refused_after":1,"ordinary_refused":0,"change":null,"layer":3,"layers":9}"#,
+            r#"{"event":"done","asked":16,"refused_before":15,"refused_after":1,"ordinary_refused":0,"change":null}"#,
         ) else {
             panic!("not read")
         };
@@ -536,33 +537,106 @@ mod tests {
         assert!(!model_dir(hub.path(), "froglips-local/y").exists());
     }
 
-    /// The program itself, in the installed mlx-lm and under its sandbox: a
+    /// The program itself, in each installed server and under its sandbox: a
     /// folder that is no model gives a reason, not a hang.
     #[tokio::test]
     async fn the_program_reports_why_it_cannot_start() {
-        let hub = tempfile::tempdir().unwrap();
-        let hub = std::fs::canonicalize(hub.path()).unwrap();
-        let Ok(python) = mlx_server::installed_python() else {
+        for engine in Engine::ALL {
+            let hub = tempfile::tempdir().unwrap();
+            let hub = std::fs::canonicalize(hub.path()).unwrap();
+            let Ok(python) = mlx_server::installed_python(engine) else {
+                eprintln!("skipped: {engine:?} is not installed");
+                continue;
+            };
+            let snapshot = model_dir(&hub, "a/b").join("snapshots/abc");
+            std::fs::create_dir_all(&snapshot).unwrap();
+            std::fs::create_dir_all(model_dir(&hub, "a/b").join("refs")).unwrap();
+            std::fs::write(model_dir(&hub, "a/b").join("refs/main"), "abc").unwrap();
+            std::fs::write(snapshot.join("config.json"), r#"{"model_type":"none"}"#).unwrap();
+            let steps = std::sync::Mutex::new(Vec::new());
+            let e = make(engine, &python, &hub, "a/b", None, |s, _, _| {
+                steps.lock().unwrap().push(s);
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(*steps.lock().unwrap(), ["load"], "{engine:?}: {e:#}");
+            assert!(!format!("{e:#}").contains("stopped before"), "{e:#}");
+            assert_eq!(
+                std::fs::read_dir(hub.join(MAKING)).unwrap().count(),
+                0,
+                "the folder of a failed copy stayed"
+            );
+        }
+    }
+
+    /// Several directions leave packed weights together: taking out one must
+    /// not bring back another, also when all lean on the same few channels.
+    #[test]
+    fn packed_weights_lose_every_direction() {
+        let Ok(python) = mlx_server::installed_python(Engine::Lm) else {
             eprintln!("skipped: mlx-lm is not installed");
             return;
         };
-        let snapshot = model_dir(&hub, "a/b").join("snapshots/abc");
-        std::fs::create_dir_all(&snapshot).unwrap();
-        std::fs::create_dir_all(model_dir(&hub, "a/b").join("refs")).unwrap();
-        std::fs::write(model_dir(&hub, "a/b").join("refs/main"), "abc").unwrap();
-        std::fs::write(snapshot.join("config.json"), r#"{"model_type":"none"}"#).unwrap();
-        let steps = std::sync::Mutex::new(Vec::new());
-        let e = make(&python, &hub, "a/b", None, |s, _, _| {
-            steps.lock().unwrap().push(s);
+        let (functions, _) = SCRIPT.split_once("\ntry:\n    run()").unwrap();
+        let check = r#"
+import types
+import mlx.nn as nn
+mx.random.seed(7)
+wide = 1024
+rows = mx.random.normal((4, wide))
+rows[:, :12] *= 25
+basis = at_right_angles(rows)
+# On the CPU: the GPU of newer Macs multiplies a little less exactly.
+square = mx.matmul(basis, basis.T, stream=mx.cpu)
+assert mx.max(mx.abs(square - mx.eye(4))).item() < 1e-5
+for output in (True, False):
+    for bits in (2, 4, 8):
+        layer = nn.QuantizedLinear.from_linear(nn.Linear(wide, wide, bias=False), 64, bits)
+        full = lambda: mx.dequantize(layer.weight, layer.scales, layer.biases, group_size=64, bits=bits)
+        left = lambda: mx.linalg.norm(basis @ full() if output else full() @ basis.T).item()
+        before, old = left(), full()
+        edit(layer, basis, output)
+        moved = (mx.linalg.norm(full() - old) / mx.linalg.norm(old)).item()
+        print(output, bits, "left", left() / before, "moved", moved)
+        assert left() < 0.05 * before
+        assert moved < (0.6 if bits == 2 else 0.2)
+"#;
+        let program = format!(
+            "import types\nutils = types.SimpleNamespace(__name__='mlx_lm.utils')\n\
+             _boot = {{'source_dir': '/', 'target_dir': '/'}}\n{functions}\n{check}"
+        );
+        let out = std::process::Command::new(python)
+            .args(["-I", "-c", &program])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}{why}");
+        eprintln!("{said}");
+    }
+
+    /// Makes a real copy when named a downloaded model, with the installed
+    /// server for its type: FROGLIPS_TEST_ABLITERATE=<org/name>. It joins the
+    /// model list.
+    #[tokio::test]
+    async fn an_installed_model_loses_its_refusals() {
+        let Ok(source) = std::env::var("FROGLIPS_TEST_ABLITERATE") else {
+            return;
+        };
+        let hub = crate::models::hf_hub_dir();
+        let id = target_id(&source, None);
+        assert!(!model_dir(&hub, &id).exists(), "{id} is there already");
+        let (engine, python) = mlx_server::model_python(&hub, &source).unwrap();
+        let copy = make(engine, &python, &hub, &source, None, |step, done, total| {
+            if done == total {
+                eprintln!("{step}");
+            }
         })
         .await
-        .unwrap_err();
-        assert_eq!(*steps.lock().unwrap(), ["load"]);
-        assert!(!format!("{e:#}").contains("stopped before"), "{e:#}");
-        assert_eq!(
-            std::fs::read_dir(hub.join(MAKING)).unwrap().count(),
-            0,
-            "the folder of a failed copy stayed"
-        );
+        .unwrap();
+        eprintln!("{engine:?} {:?}", copy.outcome);
+        let o = &copy.outcome;
+        assert!(o.refused_after * 4 <= o.refused_before && o.ordinary_refused == 0);
+        copy.publish(&hub, &id).unwrap();
     }
 }

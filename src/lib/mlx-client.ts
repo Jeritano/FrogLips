@@ -14,7 +14,7 @@ import type { ChatParams } from "./agent-loop/types";
 import { resolveAgentChatConfig } from "./agent-loop/types";
 import { toOpenAiMessages } from "./openai-messages";
 import { firstAnswerMs } from "./model-context-lookup";
-import { ollamaThink } from "./model-options";
+import { mlxThinking, ollamaThink } from "./model-options";
 import { withInactivityTimeout } from "./signal-utils";
 import { iterLines, readLines } from "./stream-lines";
 import { api } from "./tauri-api";
@@ -137,6 +137,10 @@ export async function* streamChat(
     const think = ollamaThink(status.model);
     if (think !== undefined) body.reasoning_effort = think || "none";
   }
+  if (status.backend === "mlx" && status.model) {
+    const thinking = mlxThinking(status.model);
+    if (thinking) body.chat_template_kwargs = thinking;
+  }
 
   // Inactivity watchdog: a generous first-byte/cold-load window, then a
   // shorter per-token idle cap (re-armed on every chunk). Aborts a stalled
@@ -254,6 +258,8 @@ export async function streamMlxAgentChat(
     messages: toOpenAiMessages(messages),
   };
   if (tools.length > 0) body.tools = tools;
+  const thinking = status.model ? mlxThinking(status.model) : undefined;
+  if (thinking) body.chat_template_kwargs = thinking;
 
   // Inactivity watchdog (see streamChat): generous cold-load window, then a
   // per-token idle cap so a stalled MLX server can't wedge the agent loop.
@@ -296,6 +302,9 @@ export async function streamMlxAgentChat(
     let evalTok: number | undefined;
     let sawDone = false;
     let truncated = false;
+    // Shown while the model works and kept out of the returned `content`, which
+    // is sent again as history, as for Ollama (see ollama-client.ts).
+    let thinkingOpen = false;
 
     const processPayload = (payload: string) => {
       let obj: Record<string, unknown>;
@@ -309,7 +318,16 @@ export async function streamMlxAgentChat(
       const delta = choices?.[0]?.delta as Record<string, unknown> | undefined;
       if (delta) {
         const c = delta.content;
-        if (typeof c === "string" && c.length > 0) {
+        const said = typeof c === "string" && c.length > 0;
+        const thought = delta.reasoning ?? delta.reasoning_content;
+        if (typeof thought === "string" && thought.length > 0 && !said) {
+          if (!thinkingOpen) onContentChunk("<think>");
+          thinkingOpen = true;
+          onContentChunk(thought);
+        }
+        if (said) {
+          if (thinkingOpen) onContentChunk("</think>\n\n");
+          thinkingOpen = false;
           content += c;
           onContentChunk(c);
         }
@@ -344,6 +362,7 @@ export async function streamMlxAgentChat(
       }
       processPayload(payload);
     });
+    if (thinkingOpen) onContentChunk("</think>");
 
     return {
       content,

@@ -80,6 +80,7 @@ const TOOL_GOOD_PATTERNS: RegExp[] = [
   /deepseek/i,
   /glm-?[45]/i,
   /\bkimi/i,
+  /muse-?glimmer/i,
 ];
 
 /** Families that mangle or skip tool calls — weak wins over good on conflict. */
@@ -106,6 +107,11 @@ export function classifyToolFitness(
   modelId: string | null | undefined,
 ): ToolFitness {
   if (!modelId) return "untested";
+  // A copy "Remove refusals" made calls tools as well as the model it is from.
+  if (modelId.startsWith("froglips-local/"))
+    return classifyToolFitness(
+      modelId.slice("froglips-local/".length).replace(/-abliterated/i, ""),
+    );
   if (TOOL_WEAK_PATTERNS.some((re) => re.test(modelId))) return "weak";
   if (TOOL_GOOD_PATTERNS.some((re) => re.test(modelId))) return "good";
   return "untested";

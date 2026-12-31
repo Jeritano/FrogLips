@@ -97,9 +97,9 @@ describe("the choices", () => {
   });
 
   it("offer Off for a hosted model only when it lists it", () => {
-    expect(thinkingChoices(["low", "max"], true)).toEqual(["low", "max"]);
-    expect(thinkingChoices(["off", "low"], true)).toEqual(["off", "low"]);
-    expect(thinkingChoices([], false)).toEqual(["off"]);
+    expect(thinkingChoices(["low", "max"], false)).toEqual(["low", "max"]);
+    expect(thinkingChoices(["off", "low"], false)).toEqual(["off", "low"]);
+    expect(thinkingChoices([], true)).toEqual(["off"]);
     expect(thinkingLabel("max", ["low", "max"])).toBe("Full");
   });
 });

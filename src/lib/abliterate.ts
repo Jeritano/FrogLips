@@ -69,6 +69,7 @@ const STEPS: Record<string, string> = {
   load: "loading the model",
   read: "reading how it answers",
   choose: "finding what makes it refuse",
+  think: "finding how it thinks itself into refusing",
   change: "removing that",
   pack: "making it smaller",
   test: "testing the copy",

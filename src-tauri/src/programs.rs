@@ -39,7 +39,12 @@ fn system_dirs() -> Vec<PathBuf> {
 
 /// Home folders the app installs into, then `PATH`. Write-protected in the
 /// manifest, so the sandbox cannot plant a program there.
-const HOME_DIRS: &[&str] = &[".venvs/mlx/bin", ".local/bin", ".cargo/bin"];
+const HOME_DIRS: &[&str] = &[
+    ".venvs/mlx/bin",
+    ".venvs/mlx-vlm/bin",
+    ".local/bin",
+    ".cargo/bin",
+];
 
 /// The programs the app starts outside the sandbox, with the launchers local
 /// MCP servers are usually started by. The folders each one loads code from
@@ -47,6 +52,7 @@ const HOME_DIRS: &[&str] = &[".venvs/mlx/bin", ".local/bin", ".cargo/bin"];
 pub const APP_PROGRAMS: &[&str] = &[
     "ollama",
     "mlx_lm.server",
+    "mlx_vlm.server",
     "hf",
     "huggingface-cli",
     "llmpm",
@@ -90,6 +96,9 @@ fn own_copies(name: &str, home: Option<&Path>, chosen: &[PathBuf]) -> Vec<PathBu
         "mlx_lm.server" | "hf" | "huggingface-cli" => {
             own(&format!(".venvs/mlx/bin/{name}")).into_iter().collect()
         }
+        "mlx_vlm.server" => own(".venvs/mlx-vlm/bin/mlx_vlm.server")
+            .into_iter()
+            .collect(),
         "llmpm" => chosen
             .iter()
             .cloned()
@@ -1924,6 +1933,8 @@ mod tests {
             ".cargo/bin/cargo",
             ".venvs/mlx/bin/hf",
             ".venvs/mlx/lib/python3.12/site-packages/x.pth",
+            ".venvs/mlx-vlm/bin/mlx_vlm.server",
+            ".venvs/mlx-vlm/lib/python3.12/site-packages/x.pth",
             ".venvs/other/bin/python",
             ".llmpm/venv/bin/llmpm",
             // What the launchers' next install fetches.

@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -400,12 +400,12 @@ pub struct ModelMetadata {
     /// The most tokens the model itself can hold, when a model file sets a
     /// smaller `context_length`.
     pub max_context: Option<u64>,
-    /// Ollama only: the model can think before it answers.
+    /// Ollama and MLX only: the model can think before it answers.
     pub thinks: Option<bool>,
-    /// Ollama only: the thinking levels the model offers, weakest first ("off"
-    /// when it lists that too); empty when it can only think or not.
+    /// Ollama and MLX only: the thinking levels the model offers, weakest first
+    /// ("off" when it lists that too); empty when it can only think or not.
     pub thinking_levels: Vec<String>,
-    /// Ollama only: the level the model uses by itself.
+    /// Ollama and MLX only: the level the model uses by itself.
     pub thinking_default: Option<String>,
     /// Whether the model accepts images, when the backend declares it
     /// (Ollama capabilities array contains "vision", or the HF config has a
@@ -446,6 +446,12 @@ pub fn model_metadata(model: &str, backend: &str) -> ModelMetadata {
         "mlx" => hf_config_metadata(model)
             .map(|mut m| {
                 m.source = "mlx-config".into();
+                if let Some(template) = chat_template(model) {
+                    let (levels, default) = template_thinking(&template);
+                    m.thinks = Some(!levels.is_empty());
+                    m.thinking_levels = levels;
+                    m.thinking_default = default;
+                }
                 m
             })
             .unwrap_or_default(),
@@ -636,6 +642,52 @@ fn ollama_show_metadata(model: &str) -> Option<ModelMetadata> {
     })
 }
 
+/// The thinking levels a chat template takes, weakest first, and the one it
+/// uses by itself. Templates have no list of them, but name each where they
+/// check `reasoning_effort`; "off" is there when `enable_thinking` is.
+fn template_thinking(template: &str) -> (Vec<String>, Option<String>) {
+    const EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+    let quoted = |text: &str, word: &str| {
+        text.contains(&format!("'{word}'")) || text.contains(&format!("\"{word}\""))
+    };
+    let lines: Vec<&str> = template
+        .lines()
+        .filter(|l| l.contains("reasoning_effort"))
+        .collect();
+    let mut levels: Vec<String> = EFFORTS
+        .into_iter()
+        .filter(|e| lines.iter().any(|l| quoted(l, e)))
+        .map(Into::into)
+        .collect();
+    let default = lines.iter().find_map(|l| {
+        let (_, after) = l
+            .split_once(" else ")
+            .or_else(|| l.split_once("default("))?;
+        let word = after.trim_start().get(1..)?.split(['\'', '"']).next()?;
+        levels.iter().find(|e| *e == word).cloned()
+    });
+    // One name alone is only what the template falls back to.
+    if levels.len() < 2 {
+        levels.clear();
+    }
+    if template.contains("enable_thinking") {
+        levels.insert(0, "off".into());
+    }
+    (levels, default)
+}
+
+/// The chat template of a cached HF repo.
+fn chat_template(repo_id: &str) -> Option<String> {
+    let snapshot = hf_model_dir(repo_id)?;
+    let read = |name| crate::util::read_capped(&snapshot.join(name), crate::util::MODEL_JSON_CAP);
+    if let Ok(template) = read("chat_template.jinja") {
+        return String::from_utf8(template).ok();
+    }
+    let config: serde_json::Value =
+        serde_json::from_slice(&read("tokenizer_config.json").ok()?).ok()?;
+    config.get("chat_template")?.as_str().map(Into::into)
+}
+
 /// Read an MLX/native model's `config.json` from the HF hub cache and extract
 /// the real context window + a vision hint. `max_position_embeddings` is the
 /// canonical context field; a `vision_config` sub-object or a multimodal
@@ -731,10 +783,8 @@ fn newest_snapshot(hub: &Path, repo_id: &str) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
-/// Locate and parse a cached HF repo's `config.json`, from the revision that
-/// would be loaded. Returns the parsed JSON object, or None if the repo/config
-/// isn't present.
-fn read_hf_config(repo_id: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+/// The snapshot of a cached HF repo that would be loaded.
+fn hf_model_dir(repo_id: &str) -> Option<PathBuf> {
     // Reject anything that isn't a clean org/name HF repo so we never build a
     // traversal path from a hostile id (defense in depth — ids are validated
     // upstream, but this fn is reachable from the metadata command).
@@ -746,8 +796,14 @@ fn read_hf_config(repo_id: &str) -> Option<serde_json::Map<String, serde_json::V
         return None;
     }
     let hub = hf_hub_dir();
-    let snapshot = hf_snapshot_dir(&hub, repo_id).or_else(|| newest_snapshot(&hub, repo_id))?;
-    let config_path = snapshot.join("config.json");
+    hf_snapshot_dir(&hub, repo_id).or_else(|| newest_snapshot(&hub, repo_id))
+}
+
+/// Locate and parse a cached HF repo's `config.json`, from the revision that
+/// would be loaded. Returns the parsed JSON object, or None if the repo/config
+/// isn't present.
+fn read_hf_config(repo_id: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let config_path = hf_model_dir(repo_id)?.join("config.json");
     // Read within the cap the start checks use; a larger file gives no metadata.
     let bytes = crate::util::read_capped(&config_path, crate::util::MODEL_JSON_CAP).ok()?;
     match serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -776,9 +832,63 @@ pub fn delete_mlx_model(repo_id: &str) -> Result<()> {
     if !canon_target.starts_with(&canon_hub) {
         return Err(anyhow::anyhow!("model path escapes hub root"));
     }
+    let shared = shared_blobs(&canon_target);
     std::fs::remove_dir_all(&canon_target).context("failed to remove model directory")?;
     DIR_SIZE_CACHE.lock().remove(&target);
+    remove_unused_blobs(&canon_hub, &shared);
     Ok(())
+}
+
+/// The files of the cache-wide store that a repo folder's blobs link to. Newer
+/// Hugging Face libraries keep weights there, once for all repos:
+/// `hub/blobs/<first two characters>/<hash>`.
+fn shared_blobs(repo: &Path) -> HashSet<PathBuf> {
+    let Some(store) = repo
+        .parent()
+        .and_then(|hub| std::fs::canonicalize(hub.join("blobs")).ok())
+    else {
+        return HashSet::new();
+    };
+    let Ok(entries) = std::fs::read_dir(repo.join("blobs")) else {
+        return HashSet::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
+        .filter_map(|e| std::fs::canonicalize(e.path()).ok())
+        .filter(|p| p.is_file() && p.parent().and_then(Path::parent) == Some(&store))
+        .collect()
+}
+
+/// Remove those of `blobs` that no repo in the cache links to any more. Each is
+/// locked the way the Hugging Face libraries do, so a download that is about to
+/// link to one keeps it; a file that cannot be locked or checked stays.
+fn remove_unused_blobs(hub: &Path, blobs: &HashSet<PathBuf>) {
+    let beside = |blob: &Path, suffix: &str| {
+        let mut name = blob.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    for blob in blobs {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(beside(blob, ".lock"));
+        if !lock.as_ref().is_ok_and(|l| l.try_lock().is_ok()) {
+            continue;
+        }
+        let Ok(repos) = std::fs::read_dir(hub) else {
+            return;
+        };
+        let used = repos
+            .flatten()
+            .filter(|r| r.file_name() != "blobs")
+            .any(|r| shared_blobs(&r.path()).contains(blob));
+        if !used && std::fs::remove_file(blob).is_ok() {
+            let _ = std::fs::remove_file(beside(blob, ".refs"));
+        }
+    }
 }
 
 pub fn delete_ollama_model(name: &str) -> Result<()> {
@@ -871,8 +981,12 @@ fn dir_size_cache_key(path: &Path) -> Option<SystemTime> {
 fn dir_size(path: &Path) -> Result<u64> {
     // Symlinks are not counted: HF snapshots link into the blob store of the
     // same folder, whose files the walk counts, and links out of the folder
-    // are not this model's bytes.
-    let mut total = 0u64;
+    // are not this model's bytes. Except those into the store all repos share.
+    let mut total: u64 = shared_blobs(path)
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum();
     let mut stack = vec![path.to_path_buf()];
     // Best-effort walk (low-severity bug fix): a single unreadable entry
     // (permission error, a file/dir removed mid-walk by a concurrent HF
@@ -1013,6 +1127,87 @@ mod tests {
         std::fs::write(blobs.join("h"), [0u8; 100]).unwrap();
         std::os::unix::fs::symlink(blobs.join("h"), snap.join("model.safetensors")).unwrap();
         assert_eq!(dir_size(dir.path()).unwrap(), 100);
+    }
+
+    /// A repo folder whose weights are in the store all repos share.
+    fn repo_with_shared_blob(hub: &Path, name: &str, hash: &str) -> PathBuf {
+        let (repo, store) = (hub.join(name), hub.join("blobs").join(&hash[..2]));
+        std::fs::create_dir_all(repo.join("blobs")).unwrap();
+        std::fs::create_dir_all(repo.join("snapshots/rev")).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join(hash), [0u8; 100]).unwrap();
+        std::fs::write(store.join(format!("{hash}.refs")), "x").unwrap();
+        std::os::unix::fs::symlink(
+            format!("../../blobs/{}/{hash}", &hash[..2]),
+            repo.join("blobs/etag"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../blobs/etag",
+            repo.join("snapshots/rev/model.safetensors"),
+        )
+        .unwrap();
+        std::fs::write(repo.join("blobs/small"), [0u8; 7]).unwrap();
+        repo
+    }
+
+    #[test]
+    fn weights_in_the_shared_store_count_and_go_with_their_last_model() {
+        let hub = tempfile::tempdir().unwrap();
+        let hub = std::fs::canonicalize(hub.path()).unwrap();
+        let a = repo_with_shared_blob(&hub, "models--a--one", "aa11");
+        let b = repo_with_shared_blob(&hub, "models--b--two", "aa11");
+        let c = repo_with_shared_blob(&hub, "models--c--three", "bb22");
+        // Not a file of the store, so never one to remove.
+        let elsewhere = hub.join("mine.bin");
+        std::fs::write(&elsewhere, "keep").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, a.join("blobs/other")).unwrap();
+        assert_eq!(dir_size(&a).unwrap(), 107);
+
+        let shared = hub.join("blobs/aa/aa11");
+        let gone = |repo: &Path| {
+            let blobs = shared_blobs(repo);
+            std::fs::remove_dir_all(repo).unwrap();
+            remove_unused_blobs(&hub, &blobs);
+        };
+        gone(&a);
+        assert!(shared.exists(), "the other model still uses it");
+        gone(&b);
+        assert!(!shared.exists() && !hub.join("blobs/aa/aa11.refs").exists());
+        assert!(elsewhere.exists() && hub.join("blobs/bb/bb22").exists());
+
+        // A download holds the file.
+        let lock = std::fs::File::create(hub.join("blobs/bb/bb22.lock")).unwrap();
+        lock.lock().unwrap();
+        gone(&c);
+        assert!(hub.join("blobs/bb/bb22").exists());
+    }
+
+    #[test]
+    fn the_thinking_levels_of_a_chat_template() {
+        let read = |t: &str| {
+            let (levels, default) = template_thinking(t);
+            (levels.join(" "), default.unwrap_or_default())
+        };
+        let both = "{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\n\
+             {%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\n\
+             {%- if enable_thinking -%}";
+        assert_eq!(read(both), ("off low high xhigh".into(), "high".into()));
+        let always = "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}\n\
+             {{- 'Unsupported reasoning_effort' }}\n\
+             {%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}";
+        assert_eq!(
+            read(always),
+            ("low medium high xhigh".into(), "xhigh".into())
+        );
+        let switch = "{%- if enable_thinking is defined and enable_thinking is false %}";
+        assert_eq!(read(switch), ("off".into(), String::new()));
+        let one = "{%- set reasoning_effort = \"medium\" %}";
+        assert_eq!(read(one), (String::new(), String::new()));
+        assert_eq!(
+            read("{{ messages }} 'high'"),
+            (String::new(), String::new())
+        );
     }
 
     #[test]

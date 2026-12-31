@@ -6,6 +6,26 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
+### Added
+
+- **More models run in MLX.** Froglips now also uses mlx-vlm, for model types
+  mlx-lm does not know, such as Muse Glimmer. You still pick one thing, MLX; the
+  app finds the right server and runs it behind the same lock.
+- The **Thinking** menu works for MLX models that offer thinking levels.
+- **Remove refusals** works on models that run in mlx-vlm.
+
+### Changed
+
+- **Remove refusals** finds more than one way a model refuses, also the ones that
+  only show while it thinks, and leaves what ordinary requests need alone. In a
+  packed model it changes only the few values it has to, so the copy stays closer
+  to the original.
+
+### Fixed
+
+- Models downloaded with a newer Hugging Face library show their real size, and
+  removing one frees its disk space.
+
 ## [0.14.44] — 2026-12-30
 
 ### Added

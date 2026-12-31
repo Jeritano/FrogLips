@@ -94,6 +94,13 @@ describe("classifyToolFitness", () => {
     }
   });
 
+  it("a copy Froglips made is rated like the model it is from", () => {
+    const own = (name: string) => classifyToolFitness(`froglips-local/${name}`);
+    expect(own("Muse-Glimmer-1.5-30B-MLX-4bit-abliterated")).toBe("good");
+    expect(own("Qwen3-8B-abliterated-4bit")).toBe("good");
+    expect(own("gemma-3-27b-abliterated")).toBe("weak");
+  });
+
   it("weak wins over good when both match (abliterated qwen)", () => {
     expect(classifyToolFitness("qwen3-8b-uncensored")).toBe("weak");
   });

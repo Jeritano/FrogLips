@@ -128,6 +128,34 @@ describe("streamMlxAgentChat — tool_calls delta parsing", () => {
     expect(result.prompt_eval_count).toBe(11);
     expect(result.eval_count).toBe(7);
   });
+
+  it("shows the thinking and keeps it out of the history", async () => {
+    const delta = (d: unknown) => sse({ choices: [{ index: 0, delta: d }] });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        sseResponse([
+          delta({ reasoning: "Let me " }),
+          delta({ reasoning: "see." }),
+          delta({ content: "Done." }),
+          delta({ reasoning_content: "More" }),
+          "data: [DONE]\n\n",
+        ]),
+      ),
+    );
+    let shown = "";
+    const result = await streamMlxAgentChat(
+      STATUS,
+      [{ conversation_id: 1, role: "user", content: "go" }],
+      [],
+      new AbortController().signal,
+      (d) => (shown += d),
+    );
+    expect(result.content).toBe("Done.");
+    expect(shown).toBe(
+      "<think>Let me see.</think>\n\nDone.<think>More</think>",
+    );
+  });
 });
 
 describe("runAgentLoop — backend:'mlx'", () => {

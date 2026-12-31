@@ -8,14 +8,17 @@ const { api } = vi.hoisted(() => ({
     ollamaListenerCheck: vi.fn(async () => undefined),
     settingsGet: vi.fn(async () => ({})),
     modelMetadata: vi.fn(async () => ({ context_length: 1_048_576 })),
+    mlxEndpoint: vi.fn(async () => ({ base_url: "http://127.0.0.1:1", token: "t" })),
   },
 }));
 vi.mock("../tauri-api", () => ({ api }));
 
 import { streamAgentChat } from "../agent-loop/agent-chat";
 import type { AgentRunOptions } from "../agent-loop/types";
+import { streamChat, streamMlxAgentChat } from "../mlx-client";
 import { setModelOptions } from "../model-options";
 import { streamOllamaPlain } from "../ollama-plain-client";
+import type { ServerStatus } from "../../types";
 
 let bodies: Record<string, unknown>[] = [];
 beforeEach(() => {
@@ -67,5 +70,43 @@ describe.each([
     setModelOptions({ "ollama:muse": { thinking: "off" } });
     await send();
     expect(bodies.map((b) => b.think)).toEqual(["low", false]);
+  });
+});
+
+describe("a request to MLX", () => {
+  const status = {
+    running: true,
+    backend: "mlx",
+    model: "org/m",
+    host: "127.0.0.1",
+    port: 1,
+  } as ServerStatus;
+  const send = async () => {
+    for await (const c of streamChat(status, said)) if (c.done) break;
+    await streamMlxAgentChat(
+      status,
+      said,
+      [],
+      new AbortController().signal,
+      () => {},
+    );
+  };
+
+  it("carries the thinking level the user chose, in chat and agent", async () => {
+    await send();
+    setModelOptions({ "mlx:org/m": { thinking: "low" } });
+    await send();
+    setModelOptions({ "mlx:org/m": { thinking: "off" } });
+    await send();
+    const low = { enable_thinking: true, reasoning_effort: "low" };
+    const off = { enable_thinking: false };
+    expect(bodies.map((b) => b.chat_template_kwargs)).toEqual([
+      undefined,
+      undefined,
+      low,
+      low,
+      off,
+      off,
+    ]);
   });
 });

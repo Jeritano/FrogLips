@@ -44,3 +44,14 @@ export function ollamaThink(model: string): false | string | undefined {
   const level = modelOptions("ollama", model).thinking;
   return level === "off" ? false : (level ?? undefined);
 }
+
+/** The same choice for a model MLX runs, as its chat template takes it. */
+export function mlxThinking(
+  model: string,
+): { enable_thinking: boolean; reasoning_effort?: string } | undefined {
+  const level = modelOptions("mlx", model).thinking;
+  if (!level) return undefined;
+  return level === "off"
+    ? { enable_thinking: false }
+    : { enable_thinking: true, reasoning_effort: level };
+}

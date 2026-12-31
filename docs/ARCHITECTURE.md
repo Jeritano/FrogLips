@@ -3,7 +3,7 @@
 Froglips is a Tauri 2 app with a Rust core, a React 19 + TypeScript frontend, and three local backends, plus custom OpenAI-compatible backends (OpenRouter, a model served by llmpm, and others the user adds) reached through `custom_backend.rs`:
 
 1. **Ollama** — daemon at `127.0.0.1:11434`, HTTP IPC
-2. **MLX** — `mlx_lm.server` Python subprocess behind a small bundled guard (`mlx_guard.py`), HTTP IPC on a per-launch loopback port with a per-launch token
+2. **MLX** — a Python subprocess, `mlx_lm.server` or for the model types only it knows `mlx_vlm.server`, behind a small bundled guard (`mlx_guard_base.py` with `mlx_guard.py` or `mlx_vlm_guard.py`), HTTP IPC on a per-launch loopback port with a per-launch token
 3. **Native** — `mistralrs-core` + candle + Metal kernels embedded directly in the Tauri Rust process (no subprocess, no HTTP, no Python)
 
 ## High-level diagram
@@ -34,7 +34,7 @@ Froglips is a Tauri 2 app with a Rust core, a React 19 + TypeScript frontend, an
             ┌────────────┴────────────┐
             │                         │
    ┌────────▼────────┐       ┌────────▼────────┐
-   │  mlx_lm.server  │       │  ollama serve   │
+   │ mlx_lm / mlx_vlm│       │  ollama serve   │
    │  (MLX backend)  │       │  (local+cloud)  │
    └─────────────────┘       └─────────────────┘
 ```
@@ -43,9 +43,9 @@ Froglips is a Tauri 2 app with a Rust core, a React 19 + TypeScript frontend, an
 
 Froglips itself is one process (the Tauri binary `local-llm-app`). It spawns and supervises:
 
-- **One MLX server at a time** — when the user clicks *Start*, `backend_process.rs` starts `mlx_lm.server` through the guard in `mlx_server.rs` — scrubbed environment, offline, Seatbelt sandbox when it works there (otherwise it starts without one and logs a warning), free port, secret passed on stdin — and reports ready only once the listener proves it holds that launch's secret.
+- **One MLX server at a time** — when the user clicks *Start*, `backend_process.rs` starts `mlx_lm.server`, or `mlx_vlm.server` for a model type only mlx-vlm knows, through the guard in `mlx_server.rs` — scrubbed environment, offline, Seatbelt sandbox when it works there (otherwise it starts without one and logs a warning), free port, secret passed on stdin — and reports ready only once the listener proves it holds that launch's secret.
 - **Ollama** — in Ollama mode the app probes `127.0.0.1:11434`; if nothing listens there it starts `ollama serve` detached, and that service keeps running after Froglips quits. Before using it, the app checks that every process of this user seen listening where a connection there can land, and the one that takes a test connection, is `ollama`, installed where the shell sandbox cannot change it and not running under a sandbox (`listener.rs`; the same check runs right before each request to Ollama, and before each request to a custom backend or remote MCP server on this Mac). Froglips never stops a server it did not start.
-- **One job at a time that makes a copy of a model without its refusals** — `abliterate.rs` runs `abliterate.py` in the Python of the MLX server, with the same environment, sandbox and guard against model code, plus write access to the folder of the new copy. A finished copy is moved into the Hugging Face cache; a stopped or failed one is deleted.
+- **One job at a time that makes a copy of a model without its refusals** — `abliterate.rs` runs `abliterate.py` in the Python of the MLX server that knows the model, with the same environment, sandbox and guard against model code, plus write access to the folder of the new copy. A finished copy is moved into the Hugging Face cache; a stopped or failed one is deleted.
 - **One `llmpm serve` child at a time** — started from `commands/llmpm.rs` for the llmpm model source, separate from the MLX server, and stopped with the app.
 - **Shell subprocesses on demand** via the agent's `run_shell` tool — 30 s timeout by default; when the command ends, times out or is cancelled, every process it started is stopped (`agent/cage.rs`).
 
@@ -152,9 +152,9 @@ Agent-orchestration canvas backing. Stores each workflow's graph (a `{cards, edg
 
 Owns the spawned model-server child (the MLX launch itself is in `mlx_server.rs`) and the Ollama service the app starts. Captures stderr to a 64-line ring buffer (`VecDeque`). An `AtomicU64` generation counter keeps a superseded start from publishing its server, and a request counter lets a newer Start/Stop win over an older one. A crashed MLX server is auto-restarted with bounded retries and backoff; after the cap it gives up with a clear diagnostic, a model the guard refuses (for example one that would run its own Python code) is reported once with its reason and not retried, and a user-initiated stop never triggers a restart. When nothing listens on Ollama's port, it starts `ollama serve` detached with the proxy in effect and records the process (id and start time) and a hash of that proxy in `ollama-service.json` beside settings.json (`backend_process/ollama_service.rs`, status via `ollama_service_status`). When the proxy setting or the outbound hold changes, at launch, and before a Start or `ollama pull` uses it, a recorded service that is still that `ollama` process but has another proxy is asked to quit (SIGTERM, waiting for the port to close) and started again with the current one; during a hold it stays stopped. A service the app did not start is never stopped. The status also carries `cloud_bypass`: why a chat with an Ollama Cloud model would not go through the proxy now (outbound held, no service listening, the app's own service not yet restarted, or a service the app did not start). Every Ollama chat in the webview first calls `inference-gate.ts::admitOllamaCloudChat`, which first has the program on Ollama's port checked (`ollama_listener_check`, refusing with its reason) and then lets the chat through when that is empty, asks once per session and proxy setting when a person can answer (`OllamaCloudRouteHost`), and otherwise refuses with that reason; during a hold it always refuses. The quick prompt refuses natively (`check_ollama_cloud_route`).
 
-### `mlx_server.rs` + `mlx_guard.py`
+### `mlx_server.rs` + `mlx_guard_base.py`, `mlx_guard.py`, `mlx_vlm_guard.py`
 
-Launches `mlx_lm.server` through `mlx_guard.py` (embedded in the binary). The guard accepts only requests to `127.0.0.1:<port>` that carry the launch's bearer token, from no origin or the app's own origin (CORS preflight answered for that origin only); pins every request to the model and draft model the app started and refuses adapters; and refuses to load a model that ships its own Python code (`model_file`, remote code). The child runs offline (`HF_HUB_OFFLINE=1`) with a scrubbed environment, binds port 0, and exits when the app's stdin pipe closes. The webview, quick prompt and native code get the base URL and token from the `mlx_endpoint` command; the token never appears in process arguments, logs or diagnostics. A model that is still partly downloaded is completed (through the configured proxy) before the server starts.
+Launches an MLX server through its guard (embedded in the binary; the base part is the same for both). The app picks the server: it reads the model's type from its `config.json` and takes mlx-lm when the installed one knows that type, else mlx-vlm, else it says that neither does. The guard accepts only requests to `127.0.0.1:<port>` that carry the launch's bearer token, from no origin or the app's own origin (CORS preflight answered for that origin only); pins every request to the model and draft model the app started and refuses adapters; and refuses to load a model that ships its own Python code (`model_file`, remote code). The child runs offline (`HF_HUB_OFFLINE=1`) with a scrubbed environment, binds port 0, and exits when the app's stdin pipe closes. The webview, quick prompt and native code get the base URL and token from the `mlx_endpoint` command; the token never appears in process arguments, logs or diagnostics. A model that is still partly downloaded is completed (through the configured proxy) before the server starts.
 
 ### `settings.rs`
 

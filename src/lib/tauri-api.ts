@@ -469,7 +469,7 @@ export interface ModelMetadata {
   context_length: number | null;
   /** The most tokens the model can hold, when `context_length` is less. */
   max_context?: number | null;
-  /** Ollama only: the model can think before it answers. */
+  /** Ollama and MLX only: the model can think before it answers. */
   thinks?: boolean | null;
   /** The thinking levels it offers, weakest first; "off" when it lists that. */
   thinking_levels?: string[];

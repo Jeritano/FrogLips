@@ -51,7 +51,7 @@ export function useBackendProbes(watching: boolean) {
       hint: "Apple's MLX framework, installed via pip.",
       installAction: {
         kind: "inline",
-        text: "Run in Terminal: python3 -m venv ~/.venvs/mlx && ~/.venvs/mlx/bin/pip install mlx-lm",
+        text: "Run in Terminal: python3 -m venv ~/.venvs/mlx && ~/.venvs/mlx/bin/pip install mlx-lm. For the newest models and models that see images, also: python3 -m venv ~/.venvs/mlx-vlm && ~/.venvs/mlx-vlm/bin/pip install mlx-vlm==0.8.6",
       },
     },
     {
