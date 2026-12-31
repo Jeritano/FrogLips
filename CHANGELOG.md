@@ -6,6 +6,8 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ## [Unreleased]
 
+## [0.14.46] — 2026-12-31
+
 ### Added
 
 - **Tests before the agent finishes.** When the agent changed code in a chat and
