@@ -71,14 +71,31 @@ describe("tests before the end of a run", () => {
     const run = await chat([...fix, ...fix, ...fix, "I could not fix it."]);
     expect(ran).toHaveLength(3);
     expect(notes(run)[2]).toMatch(/3 times now. Stop changing files/);
-    expect(run.answer).toBe("I could not fix it.\n\n[The project's tests failed on their last run (`npm test`), so this is not finished.]");
+    expect(run.answer).toBe("I could not fix it.\n\n[The project's tests failed on their last run (`npm test`), so treat this as unfinished unless the answer explains why.]");
   });
 
-  it("runs them again when the model only claims to have fixed it", async () => {
-    exits = [1, 1, 1];
-    const run = await chat([[write("/p/a.ts")], "Done.", "Fixed!", "Really fixed!", "Fine."]);
-    expect(ran).toHaveLength(3);
-    expect(run.answer).toContain("so this is not finished");
+  it("does not repeat a failed run when nothing changed since, and says that it failed", async () => {
+    exits = [1];
+    const run = await chat([[write("/p/a.ts")], "Done.", [["read_file", { path: "/p/a.ts" }]], "Fixed!"]);
+    expect(ran).toHaveLength(1);
+    expect(notes(run)[0]).toContain("What the user asked for comes first");
+    expect(run.answer).toMatch(/^Fixed!\n\n\[The project's tests failed/);
+  });
+
+  it("runs them again after a command, which may have changed something", async () => {
+    exits = [1, 0, 0];
+    const run = await chat([[write("/p/a.ts")], "Done.", [shell("sed -i '' s/a/b/ a.ts")], "Done.", "Ok."]);
+    expect(ran.map((r) => r[0])).toEqual(["npm test", "sed -i '' s/a/b/ a.ts", "npm test"]);
+    expect(run.answer).toBe("Ok.");
+  });
+
+  it("still tests a second project when the first one stays broken", async () => {
+    disk = { "/p/a/package.json": '{"scripts":{"test":"x"}}', "/p/a/a.ts": "", "/p/b/go.mod": "", "/p/b/b.go": "" };
+    exits = [1];
+    const run = await chat([[write("/p/a/a.ts"), write("/p/b/b.go")], "Done.", "The first was broken before.", "Ok."]);
+    expect(ran.map((r) => r[0])).toEqual(["npm test", "go test ./..."]);
+    expect(notes(run)).toEqual([expect.stringContaining("FAILED"), expect.stringMatching(/go test.*they passed/)]);
+    expect(run.answer).toContain("tests failed on their last run (`npm test`)");
   });
 
   it("names test files that were changed after a failure", async () => {

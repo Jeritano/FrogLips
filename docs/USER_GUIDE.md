@@ -436,7 +436,7 @@ The cog button next to the Agent toggle opens a panel:
 When the agent changed code and says it is done, Froglips runs that project's own tests first: `npm test` (or `pnpm`, `yarn`), `cargo test`, `go test ./...`, `swift test`, `node --test`, `pytest` or Python's `unittest`, whichever the nearest project folder has. The command asks for your approval like any other, and **No** ends it for that run.
 
 - **They pass:** the agent sums up its work and the run ends.
-- **They fail:** the agent reads the output, fixes the code and the tests run again, three times at most. If they still fail, a note under the answer says the work is not finished.
+- **They fail:** the agent reads the output, fixes the code and the tests run again, three times at most. If they still fail, a note under the answer says so. What you asked for comes first: when a fix would go beyond it, or a test was already broken, the agent leaves it and tells you.
 - **They cannot run**, or take longer than 10 minutes: a note says the work is untested.
 - If test files were changed after a failure, the note names them, so you can see that the test was not simply bent to pass.
 

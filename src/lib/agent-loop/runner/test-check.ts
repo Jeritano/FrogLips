@@ -1,4 +1,5 @@
 import type { AuditOutcome, ToolCall } from "../../../types";
+import { isReadOnlyTool } from "../dispatch";
 import { splitPlainCommand } from "../shell-approvals";
 import { inWorkspace, testCommandFor, type TestCommand } from "../test-command";
 import { isFileTool, toolTargets } from "../tool-targets";
@@ -36,13 +37,16 @@ export class TestCheck {
   private readonly untested = new Set<string>();
   /** Projects whose tests passed after the last change. */
   private readonly passedIn = new Set<string>();
+  /** Projects whose tests failed, with nothing changed since. */
+  private readonly failedIn = new Set<string>();
   /** Test files changed after a run failed. */
   private readonly changedTests = new Set<string>();
   private failedRuns = 0;
-  /** What the last run came to; null = none, or it passed. */
+  /** The last run that did not pass; null = none, or it passed since. */
   private problem: { kind: "failed" | "not run"; test: TestCommand } | null = null;
-  /** The call made here whose result is not in yet. */
-  private open: { id: string; test: TestCommand; ran: boolean } | null = null;
+  /** The call made here, until the model is told about it. No result = it was
+   *  refused. */
+  private open: { id: string; test: TestCommand; result?: "passed" | "failed" | "not run" } | null = null;
   private ended = false;
 
   constructor(private readonly opts: AgentRunOptions) {
@@ -62,8 +66,9 @@ export class TestCheck {
         this.untested.delete(file);
         continue;
       }
+      if (this.failedIn.has(test.folder)) continue;
       const id = `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 8)}`;
-      this.open = { id, test, ran: false };
+      this.open = { id, test };
       const args = { command: test.command, cwd: test.folder, timeout_secs: TIMEOUT_SECONDS };
       return { id, type: "function", function: { name: "run_shell", arguments: args } };
     }
@@ -77,6 +82,8 @@ export class TestCheck {
     result: string,
   ): void {
     if (this.ended) return;
+    const ours = this.open !== null && id === this.open.id;
+    if (!ours && !isReadOnlyTool(name)) this.failedIn.clear();
     if (isFileTool(name)) {
       // One that failed may have changed some of its files first.
       for (const path of toolTargets(name, args).writes) {
@@ -89,15 +96,19 @@ export class TestCheck {
     }
     if (name !== "run_shell") return;
     const ended = outcome === "ok" ? exitOf(result) : null;
-    if (this.open && id === this.open.id) {
+    if (this.open && ours) {
       const { test } = this.open;
-      this.open.ran = true;
-      if (ended === 0) this.passed(test.folder);
-      else if (ended === null || NOT_STARTED.includes(ended)) {
-        this.problem = { kind: "not run", test };
-        this.ended = true;
-      } else {
-        this.problem = { kind: "failed", test };
+      if (ended === 0) {
+        this.open.result = "passed";
+        this.passed(test.folder);
+        return;
+      }
+      const kind = ended === null || NOT_STARTED.includes(ended) ? "not run" : "failed";
+      this.open.result = kind;
+      this.problem = { kind, test };
+      if (kind === "not run") this.ended = true;
+      else {
+        this.failedIn.add(test.folder);
         this.failedRuns++;
       }
       return;
@@ -118,17 +129,17 @@ export class TestCheck {
   /** After the turn of a call made here: what the model is told about it. */
   noteForModel(): string | null {
     if (!this.open) return null;
-    const { test, ran } = this.open;
+    const { test, result } = this.open;
     this.open = null;
-    if (!ran) {
+    if (!result) {
       // Refused: the model has been told, and nobody is asked again.
       this.ended = true;
       return null;
     }
-    if (!this.problem) {
+    if (result === "passed") {
       return `[agent-loop] The app ran the project's tests (${test.command}) after your changes and they passed. If the work is done, say in a few words what you changed.`;
     }
-    if (this.problem.kind === "not run") {
+    if (result === "not run") {
       return `[agent-loop] The app tried to run the project's tests (${test.command}), but they could not run or did not finish. Do not claim that they pass. Say what you changed and what the result above says.`;
     }
     if (this.failedRuns >= MAX_FAILED_RUNS) {
@@ -137,7 +148,8 @@ export class TestCheck {
     return (
       `[agent-loop] The app ran the project's tests (${test.command}) after your changes and they FAILED; the output is in the result above. ` +
       "Find the cause and fix the code, then finish: the tests are run again. " +
-      "Do not delete, skip or weaken a test to make it pass. If a test itself is wrong, or a failure has nothing to do with your change, leave it and say so. " +
+      "Do not delete, skip or weaken a test to make it pass. " +
+      "What the user asked for comes first: if a test itself is wrong, a failure has nothing to do with your change, or fixing it would go beyond what the user allowed, change nothing more and tell the user which tests fail and why. " +
       `${MAX_FAILED_RUNS - this.failedRuns} more run(s) before you have to stop.`
     );
   }
@@ -146,7 +158,7 @@ export class TestCheck {
   get closingNotice(): string {
     const notes: string[] = [];
     if (this.problem?.kind === "failed") {
-      notes.push(`The project's tests failed on their last run (\`${this.problem.test.command}\`), so this is not finished.`);
+      notes.push(`The project's tests failed on their last run (\`${this.problem.test.command}\`), so treat this as unfinished unless the answer explains why.`);
     } else if (this.problem) {
       notes.push(`The project's tests could not run or did not finish (\`${this.problem.test.command}\`), so this is untested.`);
     }
