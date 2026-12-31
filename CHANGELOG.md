@@ -21,6 +21,9 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
   server keeps past chats to answer the next message sooner, but kept to its
   limit only while two replies overlapped. The limit now always holds, and is at
   most half of the memory the loaded model leaves free.
+- **Very large MLX models no longer crash on long texts.** When a model leaves
+  little memory free, Froglips has it read in smaller steps. A 99 GB model on a
+  128 GB Mac failed at 32,000 tokens and now reads 127,000.
 - When a window opens, its automatic focus no longer takes the cursor away from
   where you moved it in that moment.
 

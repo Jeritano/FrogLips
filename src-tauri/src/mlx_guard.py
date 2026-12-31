@@ -44,36 +44,46 @@ if not (
 only_installed_python(utils)  # noqa: F821
 
 
-# ── Past conversations never crowd out the model ────────────────────────────
+# ── What the loaded model leaves free sets the limits ───────────────────────
+
+# Reading a prompt needs working memory that grows with the step and with the
+# conversation: a model of 99 GB on a Mac that lets it use 115 GB fails at
+# 32,000 tokens with steps of 4096 and reads 127,000 with steps of 1024.
+LARGEST_STEP = 4096
+FREE_FOR_LARGEST_STEP = 32 << 30
+SMALLEST_STEP = 512
 
 # mlx-lm keeps past conversations so that the next message is answered sooner,
 # but looks at its limit only while two replies overlap. Here the limit holds
 # for everything kept, and is at most half of what the loaded model leaves
 # free: the other half is for the reply being written.
+LEAST_KEPT = 512 << 20
 _keep = None
 _prompt_cache = getattr(server, "LRUPromptCache", None)
 _insert_cache = getattr(_prompt_cache, "insert_cache", None)
 
 
-def limit_kept(provider):
+def fit_to_memory(provider):
     global _keep
     options = getattr(provider, "cli_args", None)
-    asked = getattr(options, "prompt_cache_bytes", None)
-    if not asked:
-        return
-    _keep = asked
+    _keep = getattr(options, "prompt_cache_bytes", None)
     try:
         import mlx.core as mx
 
         free = mx.device_info()["max_recommended_working_set_size"] - mx.get_active_memory()
-        _keep = min(asked, max(free // 2, 1 << 29))
     except Exception:  # an mlx that cannot say: what was asked for
-        pass
-    options.prompt_cache_bytes = _keep
+        return
+    if _keep:
+        _keep = options.prompt_cache_bytes = min(_keep, max(free // 2, LEAST_KEPT))
+    step = LARGEST_STEP
+    while step > SMALLEST_STEP and free * LARGEST_STEP < step * FREE_FOR_LARGEST_STEP:
+        step //= 2
+    if getattr(options, "prefill_step_size", 0) > step:
+        options.prefill_step_size = step
 
 
 def insert_cache(self, *args, **kwargs):
-    if _keep is not None:
+    if _keep:
         self.max_bytes = _keep
     return _insert_cache(self, *args, **kwargs)
 
@@ -103,7 +113,7 @@ def load(self, *args, **kwargs):
             fail(_explain(e))
         raise
     if first:
-        limit_kept(self)
+        fit_to_memory(self)
     _load_done.set()
     return result
 

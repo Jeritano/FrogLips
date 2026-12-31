@@ -1168,6 +1168,8 @@ def run(*args, **options):
         /// Change the stand-in server's source: `edit` gets the default one.
         pub(crate) fn edit_server(&self, edit: impl FnOnce(&str) -> String) {
             std::fs::write(self.package.join("server.py"), edit(SERVER)).unwrap();
+            // Python would run its compiled copy when size and second are equal.
+            let _ = std::fs::remove_dir_all(self.package.join("__pycache__"));
         }
 
         pub(crate) fn hub(&self) -> PathBuf {
@@ -1629,15 +1631,17 @@ mod tests {
     }
 
     /// Past conversations get at most half of what the loaded model leaves
-    /// free, and the limit holds for every conversation that is kept.
+    /// free, the limit holds for every conversation that is kept, and a prompt
+    /// is read in smaller steps when little is free.
     #[tokio::test]
-    async fn kept_conversations_leave_room_for_the_model() {
+    async fn what_the_model_leaves_free_sets_the_limits() {
         let Some(f) = Fixture::new() else { return };
-        for (usable, model, kept) in [
-            ("120 << 30", "100 << 30", 10_u64 << 30),
-            ("120 << 30", "30 << 30", 32 << 30),
-            ("10 << 30", "11 << 30", 1 << 29),
-            ("None", "0", 32 << 30),
+        for (usable, model, kept, step) in [
+            ("120 << 30", "100 << 30", 10_u64 << 30, 2048),
+            ("120 << 30", "105 << 30", 15 << 29, 1024),
+            ("120 << 30", "30 << 30", 32 << 30, 4096),
+            ("10 << 30", "11 << 30", 1 << 29, 512),
+            ("None", "0", 32 << 30, 4096),
         ] {
             f.edit_server(|s| {
                 let own = format!(
@@ -1647,13 +1651,14 @@ mod tests {
                      sys.modules['mlx'] = types.SimpleNamespace(core=core)\n\
                      sys.modules['mlx.core'] = core\n\n\
                      class LRUPromptCache:\n    max_bytes = 1 << 63\n    \
-                     def insert_cache(self, held):\n        return [held, self.max_bytes]\n\n\
+                     def insert_cache(self, args):\n        \
+                     return [args.prompt_cache_bytes, self.max_bytes, args.prefill_step_size]\n\n\
                      class ModelProvider:\n    \
-                     cli_args = types.SimpleNamespace(prompt_cache_bytes=32 << 30)\n"
+                     cli_args = types.SimpleNamespace(prompt_cache_bytes=32 << 30, prefill_step_size=4096)\n"
                 );
                 s.replace("class ModelProvider:\n", &own).replace(
                     "{\"path\": self.path}",
-                    "LRUPromptCache().insert_cache(provider.cli_args.prompt_cache_bytes)",
+                    "LRUPromptCache().insert_cache(provider.cli_args)",
                 )
             });
             let (_child, server) = serve(f.launch("test/plain", None)).await;
@@ -1666,7 +1671,11 @@ mod tests {
                 .json()
                 .await
                 .unwrap();
-            assert_eq!(limits, [kept, kept], "{usable} with a model of {model}");
+            assert_eq!(
+                limits,
+                [kept, kept, step],
+                "{usable} with a model of {model}"
+            );
         }
     }
 
