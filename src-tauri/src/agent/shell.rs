@@ -8027,11 +8027,11 @@ mkdir -p go/bin 2>/dev/null && echo "WROTE go bin"
         }
         let dir = tempfile::tempdir().unwrap();
         let w = std::fs::canonicalize(dir.path()).unwrap();
-        // The child's own temporary folder, given as run_shell gives it.
+        // The child's own temporary folder and caches, given as run_shell gives
+        // them: on a new Mac the shared ones are not there yet.
         let own_dir = tempfile::tempdir().unwrap();
         let own = std::fs::canonicalize(own_dir.path()).unwrap();
         let profile = shell_profile_with(Some(&own), Granted::default(), Reach::Unasked).unwrap();
-        let tmpdir = tmpdir_value(&own);
         std::fs::write(w.join("README.md"), "project readme\n").unwrap();
         std::fs::write(
             w.join("hello.c"),
@@ -8063,7 +8063,6 @@ mkdir -p go/bin 2>/dev/null && echo "WROTE go bin"
         });
         let script = format!(
             r#"cd "$1"
-export TMPDIR="{tmpdir}"
 has() {{ command -v "$1" >/dev/null 2>&1; }}
 cat README.md
 t=$(mktemp -d) && touch "$t/x" && rm -r "$t" && echo "tmp ok"
@@ -8082,7 +8081,9 @@ if has cargo; then (cd crate && CARGO_TARGET_DIR="$1/target" cargo run -q --offl
 curl -s http://127.0.0.1:{port}/
 "#
         );
-        let out = run_caged(&profile, &script, &w).unwrap();
+        let envs = own_vars(&own, &[]);
+        let envs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let (out, _) = run_caged_env(&profile, &script, &w, &envs).unwrap();
         for want in [
             "project readme",
             "tmp ok",
