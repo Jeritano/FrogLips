@@ -17,6 +17,10 @@ Each section describes its release as it shipped; the [User Guide](docs/USER_GUI
 
 ### Fixed
 
+- **MLX models no longer run out of memory after many long chats.** The model
+  server keeps past chats to answer the next message sooner, but kept to its
+  limit only while two replies overlapped. The limit now always holds, and is at
+  most half of the memory the loaded model leaves free.
 - When a window opens, its automatic focus no longer takes the cursor away from
   where you moved it in that moment.
 

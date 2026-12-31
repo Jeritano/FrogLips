@@ -44,6 +44,44 @@ if not (
 only_installed_python(utils)  # noqa: F821
 
 
+# ── Past conversations never crowd out the model ────────────────────────────
+
+# mlx-lm keeps past conversations so that the next message is answered sooner,
+# but looks at its limit only while two replies overlap. Here the limit holds
+# for everything kept, and is at most half of what the loaded model leaves
+# free: the other half is for the reply being written.
+_keep = None
+_prompt_cache = getattr(server, "LRUPromptCache", None)
+_insert_cache = getattr(_prompt_cache, "insert_cache", None)
+
+
+def limit_kept(provider):
+    global _keep
+    options = getattr(provider, "cli_args", None)
+    asked = getattr(options, "prompt_cache_bytes", None)
+    if not asked:
+        return
+    _keep = asked
+    try:
+        import mlx.core as mx
+
+        free = mx.device_info()["max_recommended_working_set_size"] - mx.get_active_memory()
+        _keep = min(asked, max(free // 2, 1 << 29))
+    except Exception:  # an mlx that cannot say: what was asked for
+        pass
+    options.prompt_cache_bytes = _keep
+
+
+def insert_cache(self, *args, **kwargs):
+    if _keep is not None:
+        self.max_bytes = _keep
+    return _insert_cache(self, *args, **kwargs)
+
+
+if callable(_insert_cache):
+    _prompt_cache.insert_cache = insert_cache
+
+
 # ── Only the started model loads ────────────────────────────────────────────
 
 PINNED = {"default_model", MODEL} | ({DRAFT} if DRAFT else set())
@@ -64,6 +102,8 @@ def load(self, *args, **kwargs):
         if first:
             fail(_explain(e))
         raise
+    if first:
+        limit_kept(self)
     _load_done.set()
     return result
 

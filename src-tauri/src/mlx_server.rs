@@ -1628,6 +1628,48 @@ mod tests {
         assert!(reason.contains("server_activate"), "{reason}");
     }
 
+    /// Past conversations get at most half of what the loaded model leaves
+    /// free, and the limit holds for every conversation that is kept.
+    #[tokio::test]
+    async fn kept_conversations_leave_room_for_the_model() {
+        let Some(f) = Fixture::new() else { return };
+        for (usable, model, kept) in [
+            ("120 << 30", "100 << 30", 10_u64 << 30),
+            ("120 << 30", "30 << 30", 32 << 30),
+            ("10 << 30", "11 << 30", 1 << 29),
+            ("None", "0", 32 << 30),
+        ] {
+            f.edit_server(|s| {
+                let own = format!(
+                    "import sys, types\ncore = types.ModuleType('mlx.core')\n\
+                     core.device_info = lambda: {{'max_recommended_working_set_size': {usable}}}\n\
+                     core.get_active_memory = lambda: {model}\n\
+                     sys.modules['mlx'] = types.SimpleNamespace(core=core)\n\
+                     sys.modules['mlx.core'] = core\n\n\
+                     class LRUPromptCache:\n    max_bytes = 1 << 63\n    \
+                     def insert_cache(self, held):\n        return [held, self.max_bytes]\n\n\
+                     class ModelProvider:\n    \
+                     cli_args = types.SimpleNamespace(prompt_cache_bytes=32 << 30)\n"
+                );
+                s.replace("class ModelProvider:\n", &own).replace(
+                    "{\"path\": self.path}",
+                    "LRUPromptCache().insert_cache(provider.cli_args.prompt_cache_bytes)",
+                )
+            });
+            let (_child, server) = serve(f.launch("test/plain", None)).await;
+            let limits: Vec<u64> = loopback_client()
+                .get(format!("{}/v1/models", server.base_url()))
+                .bearer_auth(server.token())
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(limits, [kept, kept], "{usable} with a model of {model}");
+        }
+    }
+
     #[tokio::test]
     async fn a_refusal_keeps_its_exit_code_when_the_app_closes_the_pipe_meanwhile() {
         let Some(f) = Fixture::new() else { return };
