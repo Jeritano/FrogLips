@@ -5758,8 +5758,16 @@ try cfg-like 'mkdir -p cfgs/bat && echo a > cfgs/bat/config'
             let out = Command::new("/sbin/mount").output().unwrap();
             String::from_utf8_lossy(&out.stdout).contains(&on)
         };
+        // macOS may still be reading a volume it has just mounted, and refuses to
+        // unmount it for that moment.
         let unmount = || {
-            let _ = Command::new("/sbin/umount").arg(&mnt).output();
+            for _ in 0..50 {
+                let _ = Command::new("/sbin/umount").arg(&mnt).output();
+                if !mounted() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
         };
         let m = mnt.display();
         let fskit = format!("/sbin/mount -F -t msdos {dev} '{m}'");
